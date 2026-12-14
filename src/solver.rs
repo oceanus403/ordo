@@ -7,7 +7,7 @@ use crate::objective::{
     Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
     daily_capacity, daily_cost, each_day, evaluate, fragmentation, risk_weight,
 };
-use crate::physiology::trajectory;
+use crate::physiology::forecast_timeline;
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
 use crate::uncertainty::{
     ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, recommended_buffer,
@@ -912,11 +912,13 @@ impl<'a> Engine<'a> {
             .max()
             .unwrap_or(self.problem.horizon_start);
         let makespan = span(max_end, end).max(0) as f64;
-        let physiology = self
+        let (physiology, expected_lateness) = self
             .problem
             .holistic
-            .filter(|_| weight(weights.physiological) > 0.0)
-            .map_or(0.0, |profile| {
+            .filter(|_| {
+                weight(weights.physiological) > 0.0 || weight(weights.weighted_tardiness) > 0.0
+            })
+            .map_or((0.0, 0.0), |profile| {
                 let mut timeline: Vec<_> = context
                     .by_start
                     .iter()
@@ -924,10 +926,18 @@ impl<'a> Engine<'a> {
                     .chain(placement.chunks.iter().map(|c| (c.start, c.end, i)))
                     .collect();
                 timeline.sort_unstable();
-                let p = trajectory(self.problem, profile, &timeline).summary;
-                p.physiological_cost + p.productivity_loss
+                let p = forecast_timeline(
+                    self.problem,
+                    profile,
+                    &timeline,
+                    self.problem.initial_physiology.unwrap_or_default(),
+                );
+                (
+                    p.summary.physiological_cost + p.summary.productivity_loss,
+                    p.expected_lateness,
+                )
             });
-        weight(weights.weighted_tardiness) * tardiness
+        weight(weights.weighted_tardiness) * (tardiness + expected_lateness)
             + weight(weights.risk_cvar) * risk
             + weight(weights.context_switch) * switches
             + weight(weights.energy_loss) * self.energy(i, placement)
@@ -2721,6 +2731,7 @@ mod tests {
             study_plans: vec![],
             execution_profile: Default::default(),
             holistic: None,
+            initial_physiology: None,
             calendar: Calendar::new(
                 vec![TimeWindow {
                     start: horizon_start,

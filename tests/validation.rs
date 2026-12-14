@@ -10,8 +10,9 @@ use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::holistic::{
-    audit_holistic_schedule, holistic_disrupted_irregular_week, holistic_night_owl_week,
-    holistic_overloaded_week, holistic_professional_week,
+    ClosedLoopMode, audit_holistic_schedule, holistic_disrupted_irregular_week,
+    holistic_night_owl_week, holistic_overloaded_week, holistic_professional_week,
+    simulate_closed_loop_holistic,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -29,6 +30,37 @@ use ordo::solver::{SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
+
+#[test]
+fn closed_loop_protects_essential_needs_and_improves_sleep_debt_and_productivity() {
+    let run = |mode| {
+        let report = simulate_closed_loop_holistic(136431, mode);
+        assert_eq!(report.planning_failures, 0, "{mode:?}: {report:?}");
+        assert_eq!(report.essential_violations, 0, "{mode:?}: {report:?}");
+        assert!((1..=120).contains(&report.max_continuous_work_min));
+        report
+    };
+    let open = run(ClosedLoopMode::OpenLoopDeadlineFirst);
+    for mode in [
+        ClosedLoopMode::ClosedLoopBalanced,
+        ClosedLoopMode::ClosedLoopRecoveryFirst,
+    ] {
+        let closed = run(mode);
+        assert_eq!(closed.due_tasks, open.due_tasks);
+        assert!(
+            closed.max_sleep_debt_min < open.max_sleep_debt_min,
+            "{mode:?}"
+        );
+        assert!(
+            closed.final_sleep_debt_min < open.final_sleep_debt_min,
+            "{mode:?}"
+        );
+        assert!(
+            closed.mean_task_productivity > open.mean_task_productivity,
+            "{mode:?}"
+        );
+    }
+}
 
 #[test]
 fn holistic_weeks_protect_daily_needs_under_normal_and_overloaded_work() {

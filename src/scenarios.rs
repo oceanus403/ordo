@@ -72,6 +72,7 @@ fn blank(horizon_end: Minute, calendar: Calendar) -> Problem {
         study_plans: vec![],
         execution_profile: Default::default(),
         holistic: None,
+        initial_physiology: None,
     }
 }
 

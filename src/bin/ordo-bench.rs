@@ -8,8 +8,9 @@ use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::holistic::{
-    audit_holistic_schedule, holistic_disrupted_irregular_week, holistic_night_owl_week,
-    holistic_overloaded_week, holistic_professional_week,
+    ClosedLoopMode, ClosedLoopSummary, audit_holistic_schedule, holistic_disrupted_irregular_week,
+    holistic_night_owl_week, holistic_overloaded_week, holistic_professional_week,
+    simulate_closed_loop_holistic,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -894,9 +895,73 @@ fn run_holistic() -> Result<(), String> {
     Ok(())
 }
 
+fn run_closed_loop() -> Result<(), String> {
+    const SEEDS: [u64; 4] = [136431, 408917, 792271, 936097];
+    println!("### Four-seed, 14-day closed-loop Pareto trade-offs\n");
+    println!(
+        "Paired seeds: {SEEDS:?}. Counts and tardiness are pooled; productivity, sleep debt, and discretionary time are means across seeds. Circadian shift and continuous work are maxima across seeds.\n"
+    );
+    println!(
+        "| Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for mode in [
+        ClosedLoopMode::OpenLoopDeadlineFirst,
+        ClosedLoopMode::ClosedLoopBalanced,
+        ClosedLoopMode::ClosedLoopRecoveryFirst,
+    ] {
+        let outcomes: Vec<_> = SEEDS
+            .into_par_iter()
+            .map(|seed| (seed, simulate_closed_loop_holistic(seed, mode)))
+            .collect();
+        let mut totals = ClosedLoopSummary::default();
+        for (seed, report) in outcomes {
+            if report.planning_failures > 0 {
+                return Err(format!(
+                    "{mode:?}, seed {seed}: {} failed replans",
+                    report.planning_failures
+                ));
+            }
+            totals.on_time += report.on_time;
+            totals.due_tasks += report.due_tasks;
+            totals.weighted_tardiness += report.weighted_tardiness;
+            totals.completed_tasks += report.completed_tasks;
+            totals.mean_task_productivity += report.mean_task_productivity;
+            totals.max_sleep_debt_min += report.max_sleep_debt_min;
+            totals.final_sleep_debt_min += report.final_sleep_debt_min;
+            totals.max_circadian_shift_min = totals
+                .max_circadian_shift_min
+                .max(report.max_circadian_shift_min);
+            totals.mean_daily_discretionary_min += report.mean_daily_discretionary_min;
+            totals.essential_violations += report.essential_violations;
+            totals.max_continuous_work_min = totals
+                .max_continuous_work_min
+                .max(report.max_continuous_work_min);
+        }
+        let n = SEEDS.len() as f64;
+        println!(
+            "| {mode:?} | {}/{} | {:.0} | {} | {:.2}% | {:.0} / {:.0} | {:.2} | {:.2} | {} | {} |",
+            totals.on_time,
+            totals.due_tasks,
+            totals.weighted_tardiness,
+            totals.completed_tasks,
+            100.0 * totals.mean_task_productivity / n,
+            totals.max_sleep_debt_min / n,
+            totals.final_sleep_debt_min / n,
+            totals.max_circadian_shift_min,
+            totals.mean_daily_discretionary_min / n,
+            totals.essential_violations,
+            totals.max_continuous_work_min,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let result = if arguments.iter().any(|arg| arg == "--holistic") {
+    let result = if arguments.iter().any(|arg| arg == "--closed-loop") {
+        run_closed_loop()
+    } else if arguments.iter().any(|arg| arg == "--holistic") {
         run_holistic()
     } else if arguments.iter().any(|arg| arg == "--sustainable") {
         run_sustainable()

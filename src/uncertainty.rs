@@ -877,6 +877,7 @@ mod tests {
             study_plans: vec![],
             execution_profile: Default::default(),
             holistic: None,
+            initial_physiology: None,
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }

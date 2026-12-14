@@ -2,7 +2,7 @@ use crate::model::{
     ActivityKind, Calendar, DeadlineKind, DepKind, HumanExecutionProfile, Minute, Problem,
     ProtectionTier, Schedule, SplitPolicy, Task,
 };
-use crate::physiology::{Trajectory, trajectory};
+use crate::physiology::{Trajectory, forecast_timeline};
 use crate::propagate::propagate;
 use crate::uncertainty::{
     Plan, ProactiveConfig, deadline_risks, deadline_weight, recommended_buffer, span,
@@ -411,12 +411,18 @@ pub fn evaluate(
         let audit = crate::workload::audit(problem, limits, &work);
         result.hard_violations += audit.continuous_excess as f64 + audit.daily_excess as f64;
     }
-    let physiology = problem
-        .holistic
-        .map(|profile| trajectory(problem, profile, &timeline));
+    let physiology = problem.holistic.map(|profile| {
+        forecast_timeline(
+            problem,
+            profile,
+            &timeline,
+            problem.initial_physiology.unwrap_or_default(),
+        )
+    });
     if let Some(p) = &physiology {
         result.physiological_cost = p.summary.physiological_cost;
         result.productivity_loss = p.summary.productivity_loss;
+        result.weighted_tardiness += p.expected_lateness;
         result.hard_violations += p.sleep_shortfall;
     }
     human_execution(problem, &timeline, physiology.as_ref(), &mut result);
@@ -826,6 +832,7 @@ mod tests {
             study_plans: vec![],
             execution_profile: Default::default(),
             holistic: None,
+            initial_physiology: None,
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }
@@ -840,6 +847,29 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn live_physiology_forecasts_later_completion_without_making_the_plan_infeasible() {
+        let mut work = task(0, 60);
+        work.cognitive_load = 1.0;
+        work.deadline = Some(crate::model::Deadline {
+            time: 60,
+            kind: DeadlineKind::Soft,
+            tardiness_weight: 2.0,
+        });
+        let mut problem = problem(vec![work]);
+        let schedule = schedule(&[(0, 0, 60)]);
+        assert_eq!(evaluate(&problem, &schedule, None).weighted_tardiness, 0.0);
+        problem.holistic = Some(crate::model::HolisticProfile::default());
+        let rested = evaluate(&problem, &schedule, None);
+        problem.initial_physiology = Some(crate::physiology::PhysiologicalState {
+            sleep_debt_min: 480.0,
+            ..Default::default()
+        });
+        let tired = evaluate(&problem, &schedule, None);
+        assert!(tired.weighted_tardiness > rested.weighted_tardiness);
+        assert_eq!(tired.hard_violations, 0.0);
     }
 
     #[test]

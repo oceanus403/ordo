@@ -61,6 +61,8 @@ Personalize the profile with `sleep_debt_sensitivity`, `circadian_rigidity`, and
 
 Set `Task::duration_bounds = Some((min_minutes, max_minutes))` to make an activity elastic. Ordo can, for example, extend sleep from a 420-minute minimum to 540 minutes to repay debt, or adjust recovery or leisure to fit around fixed commitments. Local search changes timing and duration together and evaluates each move against the coupled objective. Bounds are hard; exact durations remain the default, and the standalone HiGHS backend does not optimize elastic activities. Holistic scheduling is off by default. The physiological coefficients and productivity scores are planning approximations, not clinical predictions or medical advice.
 
+For closed-loop planning, `PhysiologicalState` carries sleep debt, circadian shift, waking minutes since the last meal, and acute fatigue. `evaluate_physiology_from(problem, schedule, initial)` forecasts from the supplied state at the start of the horizon and returns the resulting summary and end state. Set `Problem::initial_physiology` to the state updated from actual execution before replanning; `None` starts the forecast from rest. `effective_progress_rate(productivity, cognitive_load)` converts wall-clock minutes to effective task minutes: lower productivity slows high-load work more than low-load work. The planner uses this forecast to score expected soft-deadline delays, while the simulator uses realized progress to decide when work actually completes.
+
 ## Run
 
 Building HiGHS from source requires CMake, a C++ compiler, and libclang for Rust bindings. Set `LIBCLANG_PATH` if libclang is not installed in a standard location.
@@ -287,3 +289,21 @@ EDF and Ordo use the same hard constraints and protection tiers within each scen
 | Night-Owl | Ordo | 8.0 / 8.0 | 7/7 | 5/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 5/8 | 0/11 | 65.3% | 0 / 0 | 48 |
 
 Both solvers protected all seven nights and 21 essential meals in every fixture. Ordo improved modeled productivity on all four weeks. In the disrupted/irregular week it repaid all 180 minutes of peak sleep debt by the end of the week; EDF finished with 420 minutes of debt. The productivity gains did not translate into better deadline counts: Ordo finished one fewer item on time in each overloaded fixture and three fewer in the night-owl week, even though both solvers completed all night-owl work. The night-owl meal gap also grew from 300 to 360 minutes. Meal cadence and wind-down remain soft preferences, not guarantees.
+
+### Four-seed, 14-day closed-loop Pareto trade-offs
+
+```sh
+cargo run --release --bin ordo-bench -- --closed-loop
+```
+
+The [longitudinal simulation](src/scenarios/holistic/closed_loop.rs) gives all three policies the same interrupted nights, delayed meals, urgent work, and uncertain task effort on each of four paired seeds (136431, 408917, 792271, 936097). It updates physiology and progress from executed activities and replans at daily and disruption checkpoints. Deadline First replans without the live physiological state and gives physiology little weight. Balanced carries live state at the calibrated weight; Recovery First carries live state and raises the physiology and well-being weight.
+
+Counts and weighted tardiness are pooled; unfinished tasks accrue tardiness through day 14. Productivity, peak and final sleep debt, and discretionary time are means across seeds; circadian shift and continuous work are maxima across seeds.
+
+| Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| OpenLoopDeadlineFirst | 33/306 | 1064631 | 277 | 25.23% | 840 / 840 | 36.86 | 38.52 | 0 | 120 |
+| ClosedLoopBalanced | 36/306 | 969730 | 281 | 38.63% | 195 / 105 | 28.97 | 34.70 | 0 | 120 |
+| ClosedLoopRecoveryFirst | 41/306 | 943048 | 278 | 39.92% | 165 / 90 | 28.67 | 36.93 | 0 | 120 |
+
+Recovery First had the most on-time completions and about 11.4% less weighted tardiness than Deadline First. Balanced completed the most tasks overall, and Deadline First preserved the most discretionary time. No policy dominated on all reported measures. These are trade-offs among three tested policies on simulated execution, not a proof of global Pareto optimality or evidence of clinical benefit.

@@ -975,6 +975,8 @@ pub struct Problem {
     pub study_plans: Vec<StudyPlan>,
     pub execution_profile: HumanExecutionProfile,
     pub holistic: Option<HolisticProfile>,
+    /// Observed physiological state at the start of the planning horizon.
+    pub initial_physiology: Option<crate::physiology::PhysiologicalState>,
 }
 
 impl Problem {

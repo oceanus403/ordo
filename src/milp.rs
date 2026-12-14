@@ -155,6 +155,7 @@ fn solve_model(
                 study_plans: vec![],
                 execution_profile: problem.execution_profile,
                 holistic: None,
+                initial_physiology: None,
             };
             if !evaluate(
                 &isolated,
@@ -497,6 +498,7 @@ mod tests {
             study_plans: vec![],
             execution_profile: Default::default(),
             holistic: None,
+            initial_physiology: None,
         }
     }
 

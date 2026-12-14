@@ -1,9 +1,12 @@
 //! A planning proxy for sleep homeostasis, circadian alignment and recovery.
 //! State and productivity estimates are not clinically calibrated.
 
-use crate::model::{ActivityKind, HolisticProfile, Minute, Problem, Schedule};
+use crate::model::{
+    ActivityKind, DeadlineKind, HolisticProfile, HumanExecutionProfile, Minute, Problem, Schedule,
+    Task,
+};
 use crate::objective::{cognitive_load, each_day};
-use crate::uncertainty::span;
+use crate::uncertainty::{deadline_weight, span};
 use std::collections::BTreeMap;
 
 const DAY: Minute = 1440;
@@ -28,14 +31,101 @@ pub(crate) struct Trajectory {
     pub summary: PhysiologySummary,
     pub sleep_shortfall: f64,
     pub debt: Vec<(Minute, f64)>,
+    pub expected_lateness: f64,
+    final_state: PhysiologicalState,
 }
 
-#[derive(Default)]
-struct State {
-    sleep_debt_min: f64,
-    circadian_shift_min: f64,
-    minutes_since_meal: f64,
-    acute_fatigue: f64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysiologicalState {
+    pub sleep_debt_min: f64,
+    pub circadian_shift_min: f64,
+    pub minutes_since_meal: f64,
+    pub acute_fatigue: f64,
+}
+
+/// Effective task minutes earned per wall-clock minute.
+pub fn effective_progress_rate(productivity: f64, cognitive_load: f64) -> f64 {
+    let bounded = |value: f64| {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    1.0 - 0.45 * bounded(cognitive_load) * (1.0 - bounded(productivity))
+}
+
+fn sleep_target(profile: HolisticProfile) -> f64 {
+    profile.target_sleep_min.max(profile.min_sleep_min).max(1) as f64
+}
+
+impl PhysiologicalState {
+    pub(crate) fn idle(&mut self, profile: HumanExecutionProfile, duration: f64) {
+        self.minutes_since_meal += duration;
+        self.acute_fatigue *= (-duration / profile.recovery()).exp2();
+    }
+
+    pub(crate) fn begin_sleep(&mut self, profile: HolisticProfile, start: Minute) {
+        let offset = (start.rem_euclid(DAY) - profile.bedtime_midpoint() + DAY / 2).rem_euclid(DAY)
+            - DAY / 2;
+        self.circadian_shift_min +=
+            NIGHTLY_PHASE_ADAPTATION * (offset as f64 - self.circadian_shift_min);
+    }
+
+    pub(crate) fn finish_night(&mut self, profile: HolisticProfile, slept: f64) {
+        self.sleep_debt_min = (self.sleep_debt_min + sleep_target(profile) - slept).max(0.0);
+    }
+
+    pub(crate) fn perform(
+        &mut self,
+        profile: HolisticProfile,
+        execution: HumanExecutionProfile,
+        task: &Task,
+        start: Minute,
+        duration: f64,
+    ) -> f64 {
+        match task.kind {
+            ActivityKind::Sleep => self.acute_fatigue = 0.0,
+            ActivityKind::Task => {
+                let load = cognitive_load(task);
+                let accrual = duration * load * load;
+                let midpoint = start.rem_euclid(DAY) as f64 + 0.5 * duration;
+                let alertness = profile.circadian_alertness(
+                    (midpoint - sensitivity(profile.circadian_rigidity) * self.circadian_shift_min)
+                        .rem_euclid(DAY as f64)
+                        .round() as Minute,
+                );
+                let sleep = 1.0
+                    / (1.0
+                        + sensitivity(profile.sleep_debt_sensitivity) * self.sleep_debt_min
+                            / sleep_target(profile));
+                let hunger = ((self.minutes_since_meal + 0.5 * duration)
+                    / profile.max_meal_gap_min.max(1) as f64
+                    - 1.0)
+                    .max(0.0);
+                let meal = 1.0 / (1.0 + sensitivity(profile.meal_sensitivity) * hunger);
+                let fatigue =
+                    1.0 / (1.0 + (self.acute_fatigue + 0.5 * accrual) / execution.ideal());
+                self.acute_fatigue += accrual;
+                self.minutes_since_meal += duration;
+                return (alertness * sleep * meal * fatigue).clamp(0.1, 1.0);
+            }
+            kind => {
+                let rate = if kind == ActivityKind::Recovery {
+                    2.0
+                } else {
+                    1.0
+                };
+                self.acute_fatigue *= (-rate * duration / execution.recovery()).exp2();
+                if kind == ActivityKind::Meal {
+                    self.minutes_since_meal = 0.0;
+                } else {
+                    self.minutes_since_meal += duration;
+                }
+            }
+        }
+        0.0
+    }
 }
 
 fn sensitivity(value: f64) -> f64 {
@@ -46,11 +136,25 @@ fn sensitivity(value: f64) -> f64 {
     }
 }
 
-/// Evaluate a schedule in chronological order, starting without accumulated
-/// debt or phase shift. A problem without a holistic profile returns zeroes.
+/// Evaluate from the problem's initial state, or from rest when none is supplied.
 pub fn evaluate_physiology(problem: &Problem, schedule: &Schedule) -> PhysiologySummary {
+    evaluate_physiology_from(
+        problem,
+        schedule,
+        problem.initial_physiology.unwrap_or_default(),
+    )
+    .0
+}
+
+/// Forecast from an observation at `problem.horizon_start` and return the state
+/// at `problem.horizon_end`. Without a holistic profile the state is unchanged.
+pub fn evaluate_physiology_from(
+    problem: &Problem,
+    schedule: &Schedule,
+    initial: PhysiologicalState,
+) -> (PhysiologySummary, PhysiologicalState) {
     let Some(profile) = problem.holistic else {
-        return PhysiologySummary::default();
+        return (PhysiologySummary::default(), initial);
     };
     let index: std::collections::HashMap<_, _> = problem
         .tasks
@@ -65,33 +169,44 @@ pub fn evaluate_physiology(problem: &Problem, schedule: &Schedule) -> Physiology
         .flat_map(|(i, entry)| entry.chunks.iter().map(move |c| (c.start, c.end, i)))
         .collect();
     timeline.sort_unstable();
-    trajectory(problem, profile, &timeline).summary
+    let result = forecast_timeline(problem, profile, &timeline, initial);
+    (result.summary, result.final_state)
 }
 
-pub(crate) fn trajectory(
+pub(crate) fn forecast_timeline(
     problem: &Problem,
     profile: HolisticProfile,
     timeline: &[(Minute, Minute, usize)],
+    initial: PhysiologicalState,
 ) -> Trajectory {
     let mut result = Trajectory::default();
-    let mut state = State::default();
+    let mut state = initial;
+    result.summary.max_sleep_debt_min = initial.sleep_debt_min;
+    result.summary.max_circadian_shift_min = initial.circadian_shift_min.abs();
     let mut sleep = BTreeMap::<Minute, (Minute, f64)>::new();
+    let mut began_sleep = std::collections::BTreeSet::new();
     let mut leisure = BTreeMap::<Minute, f64>::new();
     let mut deep_work = Vec::<(Minute, Minute, f64)>::new();
+    let mut work_progress = BTreeMap::<usize, (Minute, f64, f64)>::new();
     let mut previous_end = problem.horizon_start;
     let mut last_pause = previous_end;
+    let mut waking_before_horizon = initial.minutes_since_meal;
     let minimum = profile.min_sleep_min.max(0) as f64;
-    let target = (profile.target_sleep_min as f64).max(minimum).max(1.0);
+    let target = sleep_target(profile);
     let meal_gap = profile.max_meal_gap_min.max(1) as f64;
     let meal_sensitivity = sensitivity(profile.meal_sensitivity);
     let rigidity = sensitivity(profile.circadian_rigidity);
     let debt_sensitivity = sensitivity(profile.sleep_debt_sensitivity);
-    let recovery = problem.execution_profile.recovery();
-    let ideal = problem.execution_profile.ideal();
     let mut work_minutes = 0.0;
     let first = problem.horizon_start.div_euclid(DAY)
         + Minute::from(problem.horizon_start.rem_euclid(DAY) != 0);
     let stop = problem.horizon_end.div_euclid(DAY);
+    let first_leisure_day = problem.horizon_start.div_euclid(DAY);
+    let partial_day_has_leisure = first_leisure_day < first
+        && problem.tasks.iter().any(|task| {
+            task.kind == ActivityKind::Discretionary
+                && task.release.div_euclid(DAY) == first_leisure_day
+        });
     // Aggregate interrupted sleep by wake day before charging the night's target.
     for &(s, e, i) in timeline {
         let start = s.max(problem.horizon_start);
@@ -107,24 +222,30 @@ pub(crate) fn trajectory(
         let (_, slept) = sleep.entry(day).or_insert(((day + 1) * DAY, 0.0));
         result.sleep_shortfall += (minimum - *slept).max(0.0);
     }
-    let mut debt = 0.0_f64;
+    let mut debt = initial;
     let mut nightly_debt_cost = 0.0;
     let wakes: Vec<_> = sleep
         .into_iter()
         .map(|(day, (wake, slept))| {
-            debt = (debt + target - slept).max(0.0);
+            debt.finish_night(profile, slept);
             if (first..stop).contains(&day) {
-                nightly_debt_cost += debt_sensitivity * debt;
+                nightly_debt_cost += debt_sensitivity * debt.sleep_debt_min;
             }
-            result.summary.max_sleep_debt_min = result.summary.max_sleep_debt_min.max(debt);
-            (wake, debt)
+            result.summary.max_sleep_debt_min =
+                result.summary.max_sleep_debt_min.max(debt.sleep_debt_min);
+            (wake, debt.sleep_debt_min)
         })
         .collect();
-    result.summary.final_sleep_debt_min = debt;
-    result.debt = wakes
-        .iter()
-        .map(|&(wake, debt)| (wake, debt_sensitivity * debt / target))
-        .collect();
+    result.summary.final_sleep_debt_min = debt.sleep_debt_min;
+    result.debt.push((
+        problem.horizon_start,
+        debt_sensitivity * initial.sleep_debt_min / target,
+    ));
+    result.debt.extend(
+        wakes
+            .iter()
+            .map(|&(wake, debt)| (wake, debt_sensitivity * debt / target)),
+    );
     let mut wakes = wakes.into_iter().peekable();
     for &(s, e, i) in timeline {
         let start = s.max(previous_end).max(problem.horizon_start);
@@ -135,90 +256,71 @@ pub(crate) fn trajectory(
         while wakes.peek().is_some_and(|&(wake, _)| wake <= start) {
             state.sleep_debt_min = wakes.next().unwrap().1;
         }
-        let idle = span(previous_end, start) as f64;
-        state.minutes_since_meal += idle;
-        state.acute_fatigue *= (-idle / recovery).exp2();
+        state.idle(problem.execution_profile, span(previous_end, start) as f64);
         let duration = span(start, end) as f64;
         let task = &problem.tasks[i];
         if matches!(task.kind, ActivityKind::Meal | ActivityKind::Sleep) {
             result.summary.physiological_cost +=
-                (span(last_pause, start) as f64 - meal_gap).max(0.0) * meal_sensitivity;
+                (waking_before_horizon + span(last_pause, start) as f64 - meal_gap).max(0.0)
+                    * meal_sensitivity;
+            waking_before_horizon = 0.0;
             last_pause = end;
         }
-        match task.kind {
-            ActivityKind::Sleep => {
-                if start != problem.horizon_start {
-                    let offset = (start.rem_euclid(DAY) - profile.bedtime_midpoint() + DAY / 2)
-                        .rem_euclid(DAY)
-                        - DAY / 2;
-                    state.circadian_shift_min +=
-                        NIGHTLY_PHASE_ADAPTATION * (offset as f64 - state.circadian_shift_min);
-                    result.summary.max_circadian_shift_min = result
-                        .summary
-                        .max_circadian_shift_min
-                        .max(state.circadian_shift_min.abs());
-                    result.summary.physiological_cost +=
-                        rigidity * profile.bedtime_distance(start) as f64;
-                }
-                let wind_down = start.saturating_sub(profile.pre_sleep_wind_down_min.max(0));
-                for &(s, e, load) in deep_work
-                    .iter()
-                    .rev()
-                    .take_while(|&&(_, e, _)| e > wind_down)
-                {
-                    result.summary.physiological_cost +=
-                        span(s.max(wind_down), e.min(start)).max(0) as f64 * load;
-                }
-                state.acute_fatigue = 0.0;
+        if task.kind == ActivityKind::Sleep && began_sleep.insert((end - 1).div_euclid(DAY)) {
+            if start != problem.horizon_start || start.rem_euclid(DAY) != 0 {
+                state.begin_sleep(profile, start);
+                result.summary.max_circadian_shift_min = result
+                    .summary
+                    .max_circadian_shift_min
+                    .max(state.circadian_shift_min.abs());
+                result.summary.physiological_cost +=
+                    rigidity * profile.bedtime_distance(start) as f64;
             }
+            let wind_down = start.saturating_sub(profile.pre_sleep_wind_down_min.max(0));
+            for &(s, e, load) in deep_work
+                .iter()
+                .rev()
+                .take_while(|&&(_, e, _)| e > wind_down)
+            {
+                result.summary.physiological_cost +=
+                    span(s.max(wind_down), e.min(start)).max(0) as f64 * load;
+            }
+        }
+        let productivity = state.perform(profile, problem.execution_profile, task, start, duration);
+        match task.kind {
             ActivityKind::Task => {
                 let load = cognitive_load(task);
-                let accrual = duration * load * load;
-                let midpoint = start.rem_euclid(DAY) as f64 + 0.5 * duration;
-                let alertness = profile.circadian_alertness(
-                    (midpoint - rigidity * state.circadian_shift_min)
-                        .rem_euclid(DAY as f64)
-                        .round() as Minute,
-                );
-                let sleep_factor = 1.0 / (1.0 + debt_sensitivity * state.sleep_debt_min / target);
-                let hunger =
-                    ((state.minutes_since_meal + 0.5 * duration) / meal_gap - 1.0).max(0.0);
-                let meal_factor = 1.0 / (1.0 + meal_sensitivity * hunger);
-                let fatigue_factor = 1.0 / (1.0 + (state.acute_fatigue + 0.5 * accrual) / ideal);
-                let productivity =
-                    (alertness * sleep_factor * meal_factor * fatigue_factor).clamp(0.1, 1.0);
                 work_minutes += duration;
                 result.summary.productivity_loss += duration * (1.0 - productivity);
-                state.acute_fatigue += accrual;
+                if task
+                    .deadline
+                    .is_some_and(|due| due.kind == DeadlineKind::Soft)
+                {
+                    let totals = work_progress.entry(i).or_default();
+                    totals.0 = end;
+                    totals.1 += duration;
+                    totals.2 += duration * effective_progress_rate(productivity, load);
+                }
                 if load >= 0.5 {
                     deep_work.push((start, end, load));
                 }
             }
-            kind => {
-                let rate = if kind == ActivityKind::Recovery {
-                    2.0
-                } else {
-                    1.0
-                };
-                state.acute_fatigue *= (-rate * duration / recovery).exp2();
-                if kind == ActivityKind::Discretionary {
-                    each_day(start, end, |day, s, e| {
-                        *leisure.entry(day).or_default() += span(s, e) as f64
-                    });
-                }
-            }
-        }
-        if task.kind == ActivityKind::Meal {
-            state.minutes_since_meal = 0.0;
-        } else if task.kind != ActivityKind::Sleep {
-            state.minutes_since_meal += duration;
+            ActivityKind::Discretionary => each_day(start, end, |day, s, e| {
+                *leisure.entry(day).or_default() += span(s, e) as f64;
+            }),
+            _ => {}
         }
         previous_end = end;
     }
     result.summary.physiological_cost +=
-        (span(last_pause, problem.horizon_end) as f64 - meal_gap).max(0.0) * meal_sensitivity;
+        (waking_before_horizon + span(last_pause, problem.horizon_end) as f64 - meal_gap).max(0.0)
+            * meal_sensitivity;
     result.summary.physiological_cost += nightly_debt_cost
-        + (first..stop)
+        + (if partial_day_has_leisure {
+            first_leisure_day
+        } else {
+            first
+        }..stop)
             .map(|day| {
                 (profile.min_daily_discretionary_min as f64
                     - leisure.get(&day).copied().unwrap_or_default())
@@ -229,6 +331,24 @@ pub(crate) fn trajectory(
         result.summary.mean_task_productivity =
             1.0 - result.summary.productivity_loss / work_minutes;
     }
+    for (i, (end, wall, progress)) in work_progress {
+        let task = &problem.tasks[i];
+        let due = task.deadline.unwrap().time;
+        let extra = (task.remaining_duration() as f64 - progress).max(0.0) / (progress / wall);
+        let margin = span(due, end) as f64;
+        result.expected_lateness += ((margin + extra).max(0.0) - margin.max(0.0))
+            * (if task.priority.is_finite() {
+                task.priority.max(0.0)
+            } else {
+                0.0
+            } + deadline_weight(task));
+    }
+    state.idle(
+        problem.execution_profile,
+        span(previous_end, problem.horizon_end).max(0) as f64,
+    );
+    state.sleep_debt_min = result.summary.final_sleep_debt_min;
+    result.final_state = state;
     result
 }
 
@@ -340,5 +460,62 @@ mod tests {
         problem.holistic = None;
         result = evaluate_physiology(&problem, &Schedule::default());
         assert_eq!(result, PhysiologySummary::default());
+    }
+
+    #[test]
+    fn forecast_carries_observed_state_across_adjacent_work_horizons() {
+        let mut problem = holistic_professional_week();
+        problem.horizon_start = 570;
+        problem.horizon_end = 630;
+        let work = problem
+            .tasks
+            .iter()
+            .find(|t| t.kind == ActivityKind::Task)
+            .unwrap();
+        let work_id = work.id;
+        let scheduled = |start, end| Schedule {
+            tasks: vec![ScheduledTask {
+                task_id: work_id,
+                chunks: vec![ScheduledChunk { start, end }],
+            }],
+        };
+        let initial = PhysiologicalState {
+            sleep_debt_min: 180.0,
+            circadian_shift_min: 45.0,
+            minutes_since_meal: 360.0,
+            acute_fatigue: 50.0,
+        };
+        let (first, observed) = evaluate_physiology_from(&problem, &scheduled(570, 630), initial);
+        assert_eq!(observed.sleep_debt_min, initial.sleep_debt_min);
+        assert_eq!(observed.circadian_shift_min, initial.circadian_shift_min);
+        assert_eq!(observed.minutes_since_meal, 420.0);
+        assert!(observed.acute_fatigue > initial.acute_fatigue);
+        assert_eq!(first.max_sleep_debt_min, initial.sleep_debt_min);
+        problem.horizon_start = 630;
+        problem.horizon_end = 690;
+        let (second, _) = evaluate_physiology_from(&problem, &scheduled(630, 690), observed);
+        let rested = evaluate_physiology(&problem, &scheduled(630, 690));
+        assert!(second.mean_task_productivity < rested.mean_task_productivity);
+        problem.initial_physiology = Some(observed);
+        assert_eq!(evaluate_physiology(&problem, &scheduled(630, 690)), second);
+        problem.holistic = None;
+        assert_eq!(
+            evaluate_physiology_from(&problem, &Schedule::default(), observed),
+            (PhysiologySummary::default(), observed),
+        );
+    }
+
+    #[test]
+    fn effective_progress_rate_is_monotone_and_bounded() {
+        for load in [0.1, 0.5, 1.0] {
+            let rate = |p| effective_progress_rate(p, load);
+            assert!(rate(0.0) >= 0.55 && rate(0.0) < rate(0.5));
+            assert!(rate(0.5) < rate(1.0));
+            assert_eq!(rate(1.0), 1.0);
+        }
+        assert_eq!(effective_progress_rate(0.0, 0.0), 1.0);
+        assert!(effective_progress_rate(0.5, 0.1) > effective_progress_rate(0.5, 1.0));
+        assert_eq!(effective_progress_rate(f64::NAN, 1.0), 0.55);
+        assert_eq!(effective_progress_rate(2.0, 3.0), 1.0);
     }
 }

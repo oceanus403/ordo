@@ -9,6 +9,9 @@ use crate::model::{
 use crate::physiology::evaluate_physiology;
 use std::collections::BTreeMap;
 
+mod closed_loop;
+pub use closed_loop::{ClosedLoopMode, ClosedLoopSummary, simulate_closed_loop_holistic};
+
 const WEEK: Minute = 7 * DAY;
 
 /// Two work projects, meetings and weekday exercise alongside daily needs.
