@@ -416,11 +416,11 @@ impl Calendar {
             if let Some(used) = contribution(&reachable, &choices[1..], target) {
                 let mut chunks = Vec::new();
                 let mut remaining = target - used;
-                append_chunks_reverse(&mut chunks, start, used * unit, min_chunk, max_chunk);
+                append_chunks_reverse(&mut chunks, start, used * unit, max_chunk);
                 for (start, previous, choices) in history.into_iter().rev() {
                     let used = contribution(&previous, &choices, remaining)?;
                     remaining -= used;
-                    append_chunks_reverse(&mut chunks, start, used * unit, min_chunk, max_chunk);
+                    append_chunks_reverse(&mut chunks, start, used * unit, max_chunk);
                 }
                 chunks.reverse();
                 return Some(chunks);
@@ -580,19 +580,21 @@ fn append_chunks_reverse(
     chunks: &mut Vec<TimeWindow>,
     start: Minute,
     mut amount: Minute,
-    min: Minute,
     max: Minute,
 ) {
-    let mut count = amount / max + Minute::from(amount % max != 0);
-    while count > 0 {
-        let size = max.min(amount - (count - 1) * min);
+    if amount == 0 {
+        return;
+    }
+    let count = 1 + (amount - 1) / max;
+    let (size, extra) = (amount / count, amount % count);
+    for index in 0..count {
+        let size = size + Minute::from(index < extra);
         let end = start + amount;
         chunks.push(TimeWindow {
             start: end - size,
             end,
         });
         amount -= size;
-        count -= 1;
     }
 }
 
@@ -841,6 +843,26 @@ mod tests {
                 .last(),
             Some(&window(8, 17))
         );
+    }
+
+    #[test]
+    fn preemptible_fit_balances_mandatory_adjacent_chunks_without_delaying_finish() {
+        let calendar = Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]);
+        for (duration, min, max, midpoint) in [(50, 20, 35, 25), (40, 15, 30, 20)] {
+            assert_eq!(
+                calendar.earliest_preemptible_finish(0, duration, min, max),
+                Some(vec![
+                    TimeWindow {
+                        start: 0,
+                        end: midpoint
+                    },
+                    TimeWindow {
+                        start: midpoint,
+                        end: duration
+                    },
+                ])
+            );
+        }
     }
 
     #[test]

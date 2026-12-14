@@ -1611,10 +1611,10 @@ fn local_move(
                 .filter(|&i| engine.problem.tasks[i].study_plan.is_some())
                 .collect();
             let options = if flavor == 2 && !study.is_empty() {
-                local.study_spacing = weight(local.study_spacing).max(0.1) * 4.0;
+                local.study_spacing = weight(local.study_spacing) * 4.0;
                 &study
             } else {
-                local.energy_loss = weight(local.energy_loss).max(0.1) * 4.0;
+                local.energy_loss = weight(local.energy_loss) * 4.0;
                 &order
             };
             let i = options[pick(rng, options.len())];
@@ -1631,13 +1631,13 @@ fn diversified(primary: ObjectiveWeights, iteration: usize) -> ObjectiveWeights 
     }
     let mut weights = primary;
     match iteration / 32 % 4 {
-        0 => weights.risk_cvar = weight(primary.risk_cvar).max(0.1) * 4.0,
-        1 => weights.stability = weight(primary.stability).max(0.1) * 4.0,
+        0 => weights.risk_cvar = weight(primary.risk_cvar) * 4.0,
+        1 => weights.stability = weight(primary.stability) * 4.0,
         2 => {
-            weights.energy_loss = weight(primary.energy_loss).max(0.1) * 4.0;
-            weights.context_switch = weight(primary.context_switch).max(0.1) * 3.0;
+            weights.energy_loss = weight(primary.energy_loss) * 4.0;
+            weights.context_switch = weight(primary.context_switch) * 3.0;
         }
-        _ => weights.study_spacing = weight(primary.study_spacing).max(0.1) * 4.0,
+        _ => weights.study_spacing = weight(primary.study_spacing) * 4.0,
     }
     weights
 }
@@ -2202,6 +2202,25 @@ mod tests {
     use crate::model::{
         ContextTag, Deadline, Dependency, DurationDist, EnergySlot, StudyPlan, StudyPlanId,
     };
+
+    #[test]
+    fn diversified_calibration_preserves_zero_and_relative_weights() {
+        let primary = ObjectiveWeights {
+            risk_cvar: 0.0,
+            energy_loss: 0.00025,
+            context_switch: 0.003,
+            ..ObjectiveWeights::default()
+        };
+        assert_eq!(diversified(primary, 0).risk_cvar, 0.0);
+        assert_eq!(
+            diversified(primary, 64).energy_loss,
+            primary.energy_loss * 4.0
+        );
+        assert_eq!(
+            diversified(primary, 64).context_switch,
+            primary.context_switch * 3.0
+        );
+    }
 
     fn task(id: usize, duration: Minute) -> Task {
         Task {

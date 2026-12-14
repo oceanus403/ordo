@@ -4,7 +4,9 @@ Ordo is an AGPL-3.0-only scheduling engine for a single person's calendar. It pl
 
 ## Architecture
 
-The library targets Rust edition 2024 with `rust-version = "1.100"`. It uses `good_lp` with HiGHS for mixed-integer linear programming (MILP), `rayon` for parallel search and Monte Carlo replay, and `rand`, `rand_distr`, and `statrs` for seeded randomness, duration distributions, and analytical normal probabilities. The library has nine modules in `src/`:
+The library targets Rust edition 2024 and supports Rust 1.100 and newer (`rust-version = "1.100"`). Development uses the latest stable toolchain without a patch pin; the current checks were verified on `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+
+Ordo uses `good_lp` with HiGHS for mixed-integer linear programming (MILP), `rayon` for parallel search and Monte Carlo replay, and `rand`, `rand_distr`, and `statrs` for seeded randomness, duration distributions, and analytical normal probabilities. The library has nine modules in `src/`:
 
 | Module | Responsibility |
 |---|---|
@@ -88,3 +90,19 @@ The uncertainty policies use the same 300 seeded draws; runtime excludes the Mon
 | University study plan | 25 | 85% | 36.59 → 0.00 | 0.00 → 0.00 | 206.58 → 54.54 | 16.75 → 0.56 |
 
 Cells show raw modeled costs (EDF → Ordo; lower is better). EDF is earliest deadline first. Both schedules are feasible and scored under the same profile. Ordo uses calibrated weights, 16 iterations, and a fixed seed. The profiles vary both settings together; the table does not isolate either setting's effect or measure human outcomes.
+
+### Independent schedule-quality inspection
+
+```sh
+cargo run --release --bin ordo-bench -- --inspect-schedules
+```
+
+This command prints complete default schedules and per-day totals to stderr, and structural summaries and sensitivity sweeps to stdout. The [inspection](src/scenarios/inspection.rs) measures scheduled chunks, calendar capacity, and deadlines directly, independently of the modeled objective costs above. These results use `SolverConfig::for_problem(&problem)` without overrides.
+
+| Scenario | Chunk min / median / p90 / max (min) | Chunks <25 min | Breaks ≥10 min (count / mean min) | Longest continuous work (min) | Daily workload CV (all / available days) | Quick context switches | On time / tardy / min slack (min) |
+|---|---|---:|---|---:|---|---:|---|
+| Multi-project workweek | 18 / 25 / 80 / 80 | 10 | 25 / 82.8 | 120 | 0.467 / 0.467 | 1 | 39 / 0 / 0 |
+| University study plan | 35 / 40 / 75 / 75 | 0 | 19 / 115.0 | 90 | 0.358 / 0.358 | 0 | 30 / 0 / 120 |
+| Large-scale month | 18 / 35 / 60 / 60 | 50 | 156 / 54.1 | 60 | 0.094 / 0.094 | 12 | 209 / 0 / 0 |
+
+Breaks are idle gaps between work chunks on the same day. A quick switch is a same-day project or context change with a gap under 15 minutes. Daily workload CV is the standard deviation of daily work minutes divided by their mean; available days are days with positive calendar capacity. Deadline counts include only tasks with deadlines. None of these schedules had split chunks under 15 minutes or high-load streaks over 120 minutes without a qualifying break. The month includes ten 40-minute maintenance tasks with a 30-minute chunk cap; each uses two adjacent 20-minute chunks, counted as continuous work rather than a break.

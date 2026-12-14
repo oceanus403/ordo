@@ -1,10 +1,14 @@
 use ordo::baselines::{
     MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing, solve_tabu_search,
 };
-use ordo::model::{Calendar, DurationDist, Problem, Schedule, SplitPolicy, TaskId, TimeWindow};
+use ordo::model::{
+    Calendar, Deadline, DeadlineKind, DurationDist, Problem, Schedule, ScheduledChunk,
+    ScheduledTask, SplitPolicy, TaskId, TimeWindow,
+};
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
+use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
     high_uncertainty_fat_tail, infeasible_cycle_and_overload, large_scale_month,
@@ -14,6 +18,60 @@ use ordo::scenarios::{
 use ordo::solver::{SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
 use std::time::{Duration, Instant};
+
+#[test]
+fn inspection_counts_real_gaps_boundaries_and_daily_load() {
+    let mut problem = multi_project_workweek();
+    problem.tasks.truncate(3);
+    problem.horizon_end = 2 * 1440;
+    problem.calendar = Calendar::new(
+        vec![
+            TimeWindow { start: 0, end: 200 },
+            TimeWindow {
+                start: 1440,
+                end: 1640,
+            },
+        ],
+        vec![],
+    );
+    for task in &mut problem.tasks {
+        task.cognitive_load = 0.9;
+        task.deadline.as_mut().unwrap().time = 200;
+    }
+    let schedule = Schedule {
+        tasks: problem
+            .tasks
+            .iter()
+            .zip([(0, 80), (85, 130), (140, 180)])
+            .map(|(t, (start, end))| ScheduledTask {
+                task_id: t.id,
+                chunks: vec![ScheduledChunk { start, end }],
+            })
+            .collect(),
+    };
+    let report = inspect(&problem, &schedule);
+    let s = report.structure;
+    assert_eq!(s.chunk_minutes, [40, 45, 80, 80]);
+    assert_eq!(s.long_deep_streaks, 1);
+    assert_eq!(s.longest_deep_streak, 125);
+    assert_eq!(s.longest_work, 80);
+    assert_eq!(s.breaks, 1);
+    assert_eq!(s.mean_break, 10.0);
+    assert_eq!(s.switches, 1);
+    assert_eq!(s.high_capacity_days, 1);
+    assert_eq!(s.active_daily_cv, 1.0);
+    assert_eq!(s.min_slack, Some(20));
+    assert_eq!(report.days[0].breaks, 1);
+    assert_eq!(report.days[1].breaks, 0);
+    assert_eq!(
+        report.days.iter().map(|d| d.minutes).collect::<Vec<_>>(),
+        [165, 0]
+    );
+    let empty = inspect(&problem, &Schedule::default()).structure;
+    assert_eq!(empty.chunk_minutes, [0; 4]);
+    assert_eq!(empty.min_slack, None);
+    assert_eq!(empty.daily_cv, 0.0);
+}
 
 fn beats_classic_baselines(problem: &Problem) -> Duration {
     let config = benchmark_config(problem.tasks.len());
@@ -57,6 +115,93 @@ fn university_study_plan_beats_all_baselines() {
     let problem = university_study_plan();
     assert!((35..=45).contains(&problem.tasks.len()));
     beats_classic_baselines(&problem);
+}
+
+#[test]
+fn realistic_schedules_keep_structural_quality_under_weight_changes() {
+    for (name, problem, cv_limit, short_split_limit, continuous_limit) in [
+        ("workweek", multi_project_workweek(), 0.50, 0, 120),
+        ("university", university_study_plan(), 0.50, 0, 120),
+        ("month", large_scale_month(), 0.20, 20, 150),
+    ] {
+        let config = SolverConfig {
+            iterations: if problem.tasks.len() >= 200 { 8 } else { 24 },
+            ..SolverConfig::for_problem(&problem)
+        };
+        for scale in [0.5, 1.0, 2.0] {
+            let mut config = config.clone();
+            config.weights.fatigue *= scale;
+            config.weights.workload_balance *= scale;
+            config.weights.context_switch *= scale;
+            let result = solve(&problem, &config).unwrap();
+            let audit = inspect(&problem, &result.schedule);
+            let s = audit.structure;
+            assert_eq!(result.schedule.tasks.len(), problem.tasks.len());
+            assert_eq!(s.tardy, 0);
+            assert_eq!(
+                s.on_time,
+                problem
+                    .tasks
+                    .iter()
+                    .filter(|t| t.deadline.is_some())
+                    .count()
+            );
+            assert_eq!(s.split_micro_chunks, 0);
+            assert!(
+                s.split_short_chunks <= short_split_limit,
+                "short splits: {}",
+                s.split_short_chunks
+            );
+            assert_eq!(s.excess_chunks, 0);
+            assert_eq!(s.long_deep_streaks, 0);
+            assert!(
+                s.longest_work <= continuous_limit,
+                "{name} at {scale}×: {} continuous minutes",
+                s.longest_work
+            );
+            assert!(s.breaks > 0);
+            assert_eq!(s.high_capacity_days, 0);
+            assert!(
+                s.active_daily_cv < cv_limit,
+                "daily CV: {}",
+                s.active_daily_cv
+            );
+        }
+    }
+}
+
+#[test]
+fn soft_deadline_pressure_exposes_real_recovery_tradeoff() {
+    let mut problem = multi_project_workweek();
+    problem.tasks.truncate(2);
+    problem.dependencies.clear();
+    problem.horizon_end = 240;
+    problem.calendar = Calendar::new(vec![TimeWindow { start: 0, end: 240 }], vec![]);
+    for t in &mut problem.tasks {
+        t.release = 0;
+        t.duration = DurationDist::Deterministic(80);
+        t.cognitive_load = 1.0;
+        t.deadline = Some(Deadline {
+            time: 160,
+            kind: DeadlineKind::Soft,
+            tardiness_weight: 1.0,
+        });
+    }
+    let mut config = SolverConfig {
+        iterations: 0,
+        enable_exact_refinement: false,
+        ..SolverConfig::for_problem(&problem)
+    };
+    config.weights.weighted_tardiness = 0.0;
+    let rested = solve(&problem, &config).unwrap();
+    config.weights.weighted_tardiness = 1.0;
+    let rushed = solve(&problem, &config).unwrap();
+    let a = inspect(&problem, &rested.schedule).structure;
+    let b = inspect(&problem, &rushed.schedule).structure;
+    assert_eq!((a.tardy, b.tardy), (1, 0));
+    assert!(a.breaks >= 1);
+    assert_eq!(b.longest_work, 160);
+    assert!(a.longest_deep_streak < b.longest_deep_streak);
 }
 
 #[test]

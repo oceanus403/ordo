@@ -111,7 +111,7 @@ impl ObjectiveWeights {
                 / span(problem.horizon_start, problem.horizon_end).max(1) as f64,
             fatigue: 1.0 / cognitive_scale,
             fragmentation: 1.0 / work.max(ideal),
-            workload_balance: 1.0 / cognitive_scale,
+            workload_balance: 2.0 / cognitive_scale,
         }
     }
 
@@ -904,6 +904,55 @@ mod tests {
                 assert!(o.fatigue_cost > recovered.fatigue_cost);
             }
         }
+    }
+
+    #[test]
+    fn fatigue_integral_matches_independent_time_step_reference() {
+        let profile = HumanExecutionProfile::default();
+        let mut fatigue = Fatigue::default();
+        let scheduled = [
+            (90.0, 1.0),
+            (15.0, 0.0),
+            (90.0, 1.0),
+            (45.0, 0.2),
+            (30.0, 0.85),
+        ];
+        let (mut exposure, mut streak, mut reference, mut actual): (f64, f64, f64, f64) =
+            (0.0, 0.0, 0.0, 0.0);
+        let step = 0.01;
+        for (minutes, load) in scheduled {
+            if load == 0.0 {
+                fatigue.recover(profile, minutes);
+            } else {
+                actual += fatigue.work(profile, minutes, load);
+            }
+            for _ in 0..(minutes / step).round() as usize {
+                if load < 0.3 {
+                    let recovery = if load == 0.0 {
+                        1.0
+                    } else {
+                        (1.0 - load / 0.3) / 2.0
+                    };
+                    let remaining = 1.0 - std::f64::consts::LN_2 * step * recovery / 15.0;
+                    exposure *= remaining;
+                    streak *= remaining;
+                } else {
+                    let intensity = (load - 0.3) / 0.7;
+                    let acceleration = if streak >= 105.0 {
+                        1.0 + intensity
+                    } else {
+                        1.0
+                    };
+                    exposure += load * load * acceleration * step;
+                    streak += intensity * step;
+                    reference += ((exposure / 75.0) - 1.0).max(0.0).powi(2) * step;
+                }
+            }
+        }
+        assert!(
+            (reference - actual).abs() < 0.05,
+            "{reference} vs. {actual}"
+        );
     }
 
     #[test]

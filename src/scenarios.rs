@@ -1,5 +1,7 @@
 //! Reproducible workloads for comparing scheduling policies without external datasets.
 
+pub mod inspection;
+
 use crate::model::{
     Calendar, ContextTag, Deadline, DeadlineKind, DepKind, Dependency, DurationDist, EnergySlot,
     Minute, Problem, ProjectId, RecurrenceRule, RecurringActivity, Schedule, ScheduledChunk,

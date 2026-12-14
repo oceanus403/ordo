@@ -7,6 +7,7 @@ use ordo::model::{Problem, SplitPolicy};
 use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
+use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
     infeasible_cycle_and_overload, large_scale_month, multi_project_workweek, replay_disruptions,
@@ -253,11 +254,173 @@ fn run_human_execution() -> Result<(), String> {
     Ok(())
 }
 
+fn run_structure(complete: bool) -> Result<(), String> {
+    println!();
+    println!("### Default schedule structure");
+    println!();
+    println!(
+        "| Scenario | Chunk min/median/p90/max | Chunks <25 | Deep streaks >120 / max deep min | Breaks >=10 / mean min | Max continuous work min | Quick switches | Day min/max/mean/SD | CV all/available days | Days >80% | On-time/tardy/min slack | Split tasks/mean chunks | Extra/contiguous/short/micro split chunks |"
+    );
+    println!("|---|---|---:|---|---|---:|---:|---|---|---:|---|---|---|");
+    let workloads = [
+        ("Multi-project workweek", multi_project_workweek()),
+        ("University study plan", university_study_plan()),
+        ("Large-scale month", large_scale_month()),
+    ];
+    for (name, problem) in &workloads {
+        let result = solve(problem, &SolverConfig::for_problem(problem))
+            .map_err(|e| format!("{name}: {e:?}"))?;
+        let audit = inspect(problem, &result.schedule);
+        let s = &audit.structure;
+        let [min, median, p90, max] = s.chunk_minutes;
+        let [low, high, mean, sd] = s.daily_minutes;
+        println!(
+            "| {name} | {min}/{median}/{p90}/{max} | {} | {}/{} | {}/{:.1} | {} | {} | {low:.0}/{high:.0}/{mean:.1}/{sd:.1} | {:.3}/{:.3} | {} | {}/{}/{:?} | {}/{:.2} | {}/{}/{}/{} |",
+            s.short_chunks,
+            s.long_deep_streaks,
+            s.longest_deep_streak,
+            s.breaks,
+            s.mean_break,
+            s.longest_work,
+            s.switches,
+            s.daily_cv,
+            s.active_daily_cv,
+            s.high_capacity_days,
+            s.on_time,
+            s.tardy,
+            s.min_slack,
+            s.split_tasks,
+            s.chunks_per_split,
+            s.excess_chunks,
+            s.contiguous_splits,
+            s.split_short_chunks,
+            s.split_micro_chunks,
+        );
+        if complete {
+            eprintln!("\n{name}: complete default schedule (absolute minutes)");
+            for c in &audit.chunks {
+                eprintln!(
+                    "  {}..{} ({} min) #{} {} load={:.2} project={:?} context={} due={:?}",
+                    c.start,
+                    c.end,
+                    c.end - c.start,
+                    c.task.id.0,
+                    c.task.name,
+                    c.task.cognitive_load,
+                    c.task.project.map(|p| p.0),
+                    c.task.context.0,
+                    c.task.deadline.map(|d| d.time)
+                );
+            }
+            for d in &audit.days {
+                eprintln!(
+                    "  Day {}: {}/{} min, {} breaks, {} quick switches",
+                    d.number, d.minutes, d.capacity, d.breaks, d.switches
+                );
+            }
+        }
+    }
+    println!();
+    println!(
+        "Deep = load ≥0.7; only an idle gap of ≥10 min resets a deep streak (reported in high-load minutes). Quick switches change project/context with a gap <15 min on the same day. Split extras are relative to the chunk-count lower bound from max_chunk, not proof a split was avoidable. Short/micro split chunks are <25/<15 min. Run with --inspect-schedules for full timelines and the weight and profile sweeps."
+    );
+    if complete {
+        run_weight_sweep(&workloads[..2])?;
+        run_profile_sweep(&workloads[..2])?;
+    }
+    Ok(())
+}
+
+fn run_weight_sweep(workloads: &[(&str, Problem)]) -> Result<(), String> {
+    println!();
+    println!("### Structural weight sensitivity");
+    println!();
+    println!(
+        "| Scenario | Weight multiplier(s) | Deep streaks >120 / max deep min | Max continuous work min | Breaks >=10 | Available-day CV | Short split chunks | Quick switches | Tardy/min slack |"
+    );
+    println!("|---|---|---|---:|---:|---:|---:|---:|---|");
+    type WeightChange = (&'static str, fn(&mut ObjectiveWeights));
+    let cases: [WeightChange; 11] = [
+        ("Calibrated", |_| {}),
+        ("Fatigue ×0.5", |w| w.fatigue *= 0.5),
+        ("Fatigue ×2", |w| w.fatigue *= 2.0),
+        ("Balance ×0.5", |w| w.workload_balance *= 0.5),
+        ("Balance ×2", |w| w.workload_balance *= 2.0),
+        ("Switch ×0.5", |w| w.context_switch *= 0.5),
+        ("Switch ×2", |w| w.context_switch *= 2.0),
+        ("Tardiness ×0.5", |w| w.weighted_tardiness *= 0.5),
+        ("Tardiness ×2", |w| w.weighted_tardiness *= 2.0),
+        ("No makespan", |w| w.makespan = 0.0),
+        ("No energy", |w| w.energy_loss = 0.0),
+    ];
+    for (name, problem) in workloads {
+        let default = SolverConfig::for_problem(problem);
+        for (label, change) in cases {
+            let mut config = default.clone();
+            change(&mut config.weights);
+            let result = solve(problem, &config).map_err(|e| format!("{name} / {label}: {e:?}"))?;
+            let s = inspect(problem, &result.schedule).structure;
+            println!(
+                "| {name} | {label} | {}/{} | {} | {} | {:.3} | {} | {} | {}/{:?} |",
+                s.long_deep_streaks,
+                s.longest_deep_streak,
+                s.longest_work,
+                s.breaks,
+                s.active_daily_cv,
+                s.split_short_chunks,
+                s.switches,
+                s.tardy,
+                s.min_slack,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_profile_sweep(workloads: &[(&str, Problem)]) -> Result<(), String> {
+    println!("\n### Structural profile sensitivity\n");
+    println!(
+        "| Scenario | Recovery half-life | Daily load target | Deep streaks >120 / max deep min | Max continuous work min | Breaks >=10 | Available-day CV | Micro split chunks | Quick switches | Tardy/min slack |"
+    );
+    println!("|---|---:|---:|---|---:|---:|---:|---:|---:|---|");
+    for (name, fixture) in workloads {
+        let mut problem = fixture.clone();
+        for half_life in [10, 15, 25] {
+            for target in [65, 75, 85] {
+                problem.execution_profile.recovery_half_life_min = f64::from(half_life);
+                problem.execution_profile.daily_load_target_ratio = f64::from(target) / 100.0;
+                let result = solve(&problem, &SolverConfig::for_problem(&problem))
+                    .map_err(|e| format!("{name} / {half_life} min / {target}%: {e:?}"))?;
+                let s = inspect(&problem, &result.schedule).structure;
+                println!(
+                    "| {name} | {half_life} | {target}% | {}/{} | {} | {} | {:.3} | {} | {} | {}/{:?} |",
+                    s.long_deep_streaks,
+                    s.longest_deep_streak,
+                    s.longest_work,
+                    s.breaks,
+                    s.active_daily_cv,
+                    s.split_micro_chunks,
+                    s.switches,
+                    s.tardy,
+                    s.min_slack,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    match run_head_to_head()
-        .and_then(|()| run_specialized())
-        .and_then(|()| run_human_execution())
-    {
+    let complete = std::env::args().any(|arg| arg == "--inspect-schedules");
+    let result = if complete {
+        run_structure(true)
+    } else {
+        run_head_to_head()
+            .and_then(|()| run_specialized())
+            .and_then(|()| run_human_execution())
+            .and_then(|()| run_structure(false))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("ordo-bench: {error}");
