@@ -434,6 +434,7 @@ mod tests {
                 vec![],
             ),
             study_plans: vec![],
+            execution_profile: Default::default(),
         }
     }
 

@@ -26,6 +26,19 @@ The library targets Rust edition 2024 with `rust-version = "1.100"`. It uses `go
 - **Rolling-horizon repair:** Overruns, arrivals, cancellations, deadline changes, and calendar blocks trigger an order-preserving right shift. Adaptive repair can warm-start from that plan and improve it under a stability penalty while preserving completed and in-progress history.
 - **MILP:** HiGHS, via `good_lp`, optimizes a deterministic linear objective over weighted tardiness, window-average energy loss, stability, and makespan. This proof of optimality does not cover Ordo's full objective. Movable tasks must be contiguous; fix-and-optimize can keep existing split placements outside the free set.
 
+## Human execution
+
+Each problem carries a [`HumanExecutionProfile`](src/model.rs). Defaults are a 75-minute deep-work target, a 105-minute threshold for faster fatigue buildup, and a minimum effective session of 25 minutes for deep work (15 for light work). Idle time decays fatigue with a 15-minute half-life. The default attention-residue decay time is 30 minutes, and the daily cognitive-load target is 75% of available time. These are configurable planning assumptions, not physiological limits or additional hard constraints.
+
+Ordo scores four human-execution costs:
+
+- **Fatigue and recovery:** Sustained cognitive work raises fatigue nonlinearly. Breaks reduce it exponentially, and light work can allow partial recovery.
+- **Fragmentation:** Brief sessions, restarting a split task, and long uninterrupted deep-work sessions add cost. The solver can propose balanced chunks with recovery time while respecting hard split bounds.
+- **Workload balance:** The objective penalizes uneven cognitive work across available days and load above each day's capacity-adjusted target.
+- **Context switching:** Changing project or context costs more when both tasks are demanding and the gap is short. The modeled attention residue fades as the gap grows.
+
+[`ObjectiveWeights::calibrate`](src/objective.rs) scales objectives using the problem's available time, work and cognitive demand, deadline density and slack, context diversity, study spacing, and duration uncertainty. Use `SolverConfig::for_problem(&problem)` to start with calibrated weights, then override individual weights if needed.
+
 ## Run
 
 Building HiGHS from source requires CMake, a C++ compiler, and libclang for Rust bindings. Set `LIBCLANG_PATH` if libclang is not installed in a standard location.
@@ -43,10 +56,10 @@ These tables show one release run of `ordo-bench` on the bundled fixtures. Runti
 
 | Scenario | Tasks | Ordo | HiGHS MILP | Tabu Search | Simulated Annealing | Genetic Algorithm |
 |---|---:|---|---|---|---|---|
-| Multi-project workweek | 44 | 0.997030 / 0.0 (400 ms; Pareto 2) | 0.997308 / 0.0 (9 ms; Optimal, fixed splits) | 0.997308 / 0.0 (400 ms; 2175 evals) | 0.997308 / 0.0 (400 ms; 3245 evals) | 0.997308 / 0.0 (400 ms; 10474 evals) |
-| University study plan | 38 | 0.997359 / 0.0 (400 ms; Pareto 22) | 0.999893 / 0.0 (417 ms; Feasible) | 0.999836 / 0.0 (400 ms; 4438 evals) | 0.999836 / 0.0 (400 ms; 4434 evals) | 0.999836 / 0.0 (406 ms; 10451 evals) |
-| Tight zero-slack bottleneck | 9 | 0.218750 / 0.0 (257 ms; Pareto 1) | 0.218750 / 0.0 (13 ms; Optimal) | 0.218750 / 0.0 (400 ms; 36985 evals) | 0.218750 / 0.0 (107 ms; 10001 evals) | 0.218750 / 0.0 (405 ms; 58610 evals) |
-| Large-scale month | 219 | 0.999247 / 0.0 (400 ms; Pareto 13) | — (434 ms; TimeLimitNoSolution, fixed splits) | 0.999860 / 0.0 (400 ms; 223 evals) | 0.999862 / 0.0 (400 ms; 216 evals) | 0.999857 / 0.0 (400 ms; 977 evals) |
+| Multi-project workweek | 44 | 0.914080 / 0.0 (400 ms; Pareto 6) | 0.920546 / 0.0 (14 ms; Optimal, fixed splits) | 0.920103 / 0.0 (402 ms; 2303 evals) | 0.920103 / 0.0 (400 ms; 2438 evals) | 0.920103 / 0.0 (407 ms; 3631 evals) |
+| University study plan | 38 | 0.947406 / 0.0 (400 ms; Pareto 32) | 0.977115 / 0.0 (446 ms; Feasible) | 0.969873 / 0.0 (400 ms; 2410 evals) | 0.969927 / 0.0 (400 ms; 2455 evals) | 0.969916 / 0.0 (400 ms; 5656 evals) |
+| Tight zero-slack bottleneck | 9 | 0.103530 / 0.0 (230 ms; Pareto 1) | 0.103530 / 0.0 (16 ms; Optimal) | 0.103530 / 0.0 (400 ms; 29800 evals) | 0.103530 / 0.0 (118 ms; 10001 evals) | 0.103530 / 0.0 (400 ms; 43650 evals) |
+| Large-scale month | 219 | 0.977550 / 0.0 (403 ms; Pareto 32) | — (496 ms; TimeLimitNoSolution, fixed splits) | 0.985281 / 0.0 (400 ms; 205 evals) | 0.984928 / 0.0 (400 ms; 196 evals) | 0.984623 / 0.0 (400 ms; 780 evals) |
 
 Cells report full Ordo scalar score / weighted tardiness; lower is better. Each solver has a 400 ms wall-clock target. Parallel methods can use multiple cores, and some runs finish slightly over the target. HiGHS optimality applies to its linear objective, not Ordo's full score. On split-task fixtures, HiGHS pins the split placements from earliest-deadline-first scheduling and spends the remaining budget optimizing contiguous tasks.
 
@@ -54,11 +67,24 @@ Cells report full Ordo scalar score / weighted tardiness; lower is better. Each 
 
 | Scenario | Policy / case | Runtime (ms) | Result |
 |---|---|---:|---|
-| High uncertainty / fat tail | Risk off | 1 | 300 draws; 14.3% on-time; 3834.5 CVaR-90; 1 infeasible draws |
-| High uncertainty / fat tail | Risk on | 0 | 300 draws; 77.3% on-time; 3771.9 CVaR-90; 1 infeasible draws |
-| Rolling horizon disruptions | Right shift only | 0 | Cumulative tardiness 4750.0; stability 902.5; 4/4 feasible checkpoints; history preserved |
-| Rolling horizon disruptions | Adaptive Ordo | 180 | Cumulative tardiness 120.0; stability 915.0; 4/4 feasible checkpoints; history preserved |
+| High uncertainty / fat tail | Risk off | 3 | 300 draws; 14.3% on-time; 3834.5 CVaR-90; 1 infeasible draws |
+| High uncertainty / fat tail | Risk on | 1 | 300 draws; 77.3% on-time; 3771.9 CVaR-90; 1 infeasible draws |
+| Rolling horizon disruptions | Right shift only | 1 | Cumulative tardiness 4750.0; stability 902.5; 4/4 feasible checkpoints; history preserved |
+| Rolling horizon disruptions | Adaptive Ordo | 226 | Cumulative tardiness 120.0; stability 872.5; 4/4 feasible checkpoints; history preserved |
 | Infeasible cycle | Ordo | 0 | negative cycle in temporal constraints: [1, 2, 3] |
 | Collective overload | Ordo | 0 | unary resource overload: [11, 12, 13] |
 
 The uncertainty policies use the same 300 seeded draws; runtime excludes the Monte Carlo replay. The rolling-horizon runtime includes all four repair checkpoints.
+
+### Human Execution & Sensitivity Analysis
+
+| Scenario | Recovery half-life (min) | Daily load target | Fatigue | Fragmentation | Workload balance | Context switching |
+|---|---:|---:|---:|---:|---:|---:|
+| Multi-project workweek | 10 | 65% | 3.15 → 3.15 | 8.47 → 0.00 | 16.14 → 16.14 | 6.60 → 3.66 |
+| Multi-project workweek | 15 | 75% | 3.15 → 3.15 | 8.47 → 0.00 | 16.14 → 16.14 | 6.60 → 3.66 |
+| Multi-project workweek | 25 | 85% | 3.15 → 3.15 | 8.47 → 0.00 | 16.14 → 16.14 | 6.60 → 3.65 |
+| University study plan | 10 | 65% | 10.83 → 0.00 | 0.00 → 0.00 | 206.58 → 60.36 | 16.75 → 0.48 |
+| University study plan | 15 | 75% | 18.64 → 0.00 | 0.00 → 0.00 | 206.58 → 54.54 | 16.75 → 0.55 |
+| University study plan | 25 | 85% | 36.59 → 0.00 | 0.00 → 0.00 | 206.58 → 54.54 | 16.75 → 0.56 |
+
+Cells show raw modeled costs (EDF → Ordo; lower is better). EDF is earliest deadline first. Both schedules are feasible and scored under the same profile. Ordo uses calibrated weights, 16 iterations, and a fixed seed. The profiles vary both settings together; the table does not isolate either setting's effect or measure human outcomes.

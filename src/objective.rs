@@ -1,6 +1,10 @@
-use crate::model::{Calendar, DeadlineKind, DepKind, Minute, Problem, Schedule, SplitPolicy};
+use crate::model::{
+    Calendar, DeadlineKind, DepKind, HumanExecutionProfile, Minute, Problem, Schedule, SplitPolicy,
+    Task,
+};
+use crate::propagate::propagate;
 use crate::uncertainty::{Plan, ProactiveConfig, deadline_risks, deadline_weight, span};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const DAY: Minute = 1440;
 
@@ -13,24 +17,105 @@ pub struct ObjectiveWeights {
     pub study_spacing: f64,
     pub stability: f64,
     pub makespan: f64,
+    pub fatigue: f64,
+    pub fragmentation: f64,
+    pub workload_balance: f64,
 }
 
 impl Default for ObjectiveWeights {
     fn default() -> Self {
+        // Keep deadline costs in weighted minutes. Scale other costs against
+        // a nominal focus session, workday, or calendar day.
         Self {
             weighted_tardiness: 1.0,
             risk_cvar: 1.0,
-            context_switch: 5.0,
-            energy_loss: 0.25,
-            study_spacing: 0.25,
-            stability: 0.25,
-            makespan: 0.01,
+            context_switch: 75.0 / 480.0,
+            energy_loss: 1.0 / 480.0,
+            study_spacing: 1.0 / DAY as f64,
+            stability: 1.0 / 480.0,
+            makespan: 1.0 / DAY as f64,
+            fatigue: 1.0 / 480.0,
+            fragmentation: 1.0 / 480.0,
+            workload_balance: 1.0 / 480.0,
         }
     }
 }
 
 impl ObjectiveWeights {
-    fn criteria(self) -> [f64; 7] {
+    /// Normalize by characteristic exposure, then emphasize deadline pressure,
+    /// uncertainty, and study work in proportion to their prevalence.
+    pub fn calibrate(problem: &Problem) -> Self {
+        let bounds = propagate(problem).ok();
+        let capacity = availability(problem, problem.horizon_start, problem.horizon_end).max(1.0);
+        let ideal = problem.execution_profile.ideal();
+        let (mut work, mut cognitive, mut priority_work) = (0.0, 0.0, 0.0);
+        let (mut due_work, mut pressures, mut uncertainty, mut risk_mass) = (0.0, 0.0, 0.0, 0.0);
+        let (mut deadline_mass, mut study, mut study_scale) = (0.0, 0.0, 0.0);
+        let mut contexts = HashSet::new();
+        for (i, task) in problem.tasks.iter().enumerate() {
+            let d = task.remaining_duration() as f64;
+            if d <= 0.0 {
+                continue;
+            }
+            let load = cognitive_load(task);
+            work += d;
+            cognitive += d * load;
+            priority_work += d * valid_weight(task.priority);
+            contexts.insert((task.project, task.context));
+            if let Some(plan) = problem
+                .study_plans
+                .iter()
+                .find(|p| Some(p.id) == task.study_plan)
+            {
+                study += d;
+                let spacing = &plan.ideal_spacing_minutes;
+                study_scale += if spacing.is_empty() {
+                    plan.min_spacing.max(1) as f64
+                } else {
+                    spacing
+                        .iter()
+                        .map(|&minutes| minutes.max(1) as f64)
+                        .sum::<f64>()
+                        / spacing.len() as f64
+                };
+            }
+            if let Some(due) = task.deadline {
+                due_work += d;
+                let (es, slack) = bounds.as_ref().map_or(
+                    (task.release.max(problem.horizon_start), f64::INFINITY),
+                    |p| (p.bounds[i].es, p.bounds[i].slack() as f64),
+                );
+                let due_slack = (availability(problem, es, due.time) - d).max(0.0);
+                pressures += d * d / (d + slack.min(due_slack));
+                deadline_mass += d * (valid_weight(task.priority) + deadline_weight(task));
+                uncertainty +=
+                    d * (task.duration.std_dev() / task.duration.mean().max(1.0)).clamp(0.0, 1.0);
+                risk_mass += d * deadline_weight(task);
+            }
+        }
+        let work = work.max(1.0);
+        let cognitive_scale = cognitive.max(ideal);
+        Self {
+            weighted_tardiness: if due_work > 0.0 {
+                (1.0 + pressures / due_work) * (due_work / work) / deadline_mass.max(1.0)
+            } else {
+                0.0
+            },
+            risk_cvar: (uncertainty / due_work.max(1.0)) / risk_mass.max(1.0),
+            context_switch: (1.0 - (contexts.len().max(1) as f64).recip()) * ideal
+                / cognitive_scale,
+            energy_loss: 1.0 / cognitive_scale,
+            study_spacing: (study / work) / study_scale.max(1.0),
+            stability: 1.0 / priority_work.max(ideal),
+            makespan: (work / capacity).min(1.0)
+                / span(problem.horizon_start, problem.horizon_end).max(1) as f64,
+            fatigue: 1.0 / cognitive_scale,
+            fragmentation: 1.0 / work.max(ideal),
+            workload_balance: 1.0 / cognitive_scale,
+        }
+    }
+
+    fn criteria(self) -> [f64; 10] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -39,6 +124,9 @@ impl ObjectiveWeights {
             self.study_spacing,
             self.stability,
             self.makespan,
+            self.fatigue,
+            self.fragmentation,
+            self.workload_balance,
         ]
     }
 }
@@ -54,6 +142,9 @@ pub struct ObjectiveVector {
     pub study_spacing_loss: f64,
     pub stability_cost: f64,
     pub makespan: f64,
+    pub fatigue_cost: f64,
+    pub fragmentation_cost: f64,
+    pub workload_balance_cost: f64,
 }
 
 impl ObjectiveVector {
@@ -86,7 +177,7 @@ impl ObjectiveVector {
         compress(soft).min(f64::from_bits(1.0_f64.to_bits() - 1))
     }
 
-    /// All seven soft criteria are active. Hard violation magnitude takes
+    /// All ten soft criteria are active. Hard violation magnitude takes
     /// precedence, with Pareto comparison used to break equal-violation ties.
     pub fn dominates(&self, other: &Self) -> bool {
         let hard_a = violation_cost(self.hard_violations);
@@ -105,7 +196,7 @@ impl ObjectiveVector {
         strictly_better
     }
 
-    fn criteria(self) -> [f64; 7] {
+    fn criteria(self) -> [f64; 10] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -114,6 +205,9 @@ impl ObjectiveVector {
             self.study_spacing_loss,
             self.stability_cost,
             self.makespan,
+            self.fatigue_cost,
+            self.fragmentation_cost,
+            self.workload_balance_cost,
         ]
     }
 }
@@ -184,10 +278,8 @@ pub fn evaluate(
             SplitPolicy::Preemptible {
                 min_chunk,
                 max_chunk,
-                split_penalty,
+                ..
             } => {
-                result.context_switch_cost +=
-                    chunks.len().saturating_sub(1) as f64 * valid_weight(split_penalty);
                 for chunk in chunks {
                     let duration = span(chunk.start, chunk.end);
                     if duration > 0 || needed > 0 {
@@ -200,6 +292,7 @@ pub fn evaluate(
         let Some(first) = chunks.first() else {
             continue;
         };
+        result.fragmentation_cost += fragmentation(problem.execution_profile, task, chunks);
         let start = first.start;
         let end = chunks.iter().map(|c| c.end).max().expect("nonempty task");
         times[i] = Some((start, end));
@@ -267,18 +360,7 @@ pub fn evaluate(
         }
         latest_end = Some(latest_end.map_or(end, |previous_end| previous_end.max(end)));
     }
-    for pair in timeline.windows(2) {
-        let [(prev_start, prev_end, a), (next_start, next_end, b)] = [pair[0], pair[1]];
-        if prev_end <= next_start
-            && (prev_end - 1).div_euclid(DAY) == next_start.div_euclid(DAY)
-            && problem.calendar.is_available(prev_start, next_end)
-        {
-            let (a, b) = (&problem.tasks[a], &problem.tasks[b]);
-            if a.context != b.context || a.project != b.project {
-                result.context_switch_cost += 1.0;
-            }
-        }
-    }
+    human_execution(problem, &timeline, &mut result);
 
     result.study_spacing_loss = study_spacing(problem, &times);
     result.risk_cvar = deadline_risks(problem, &plan, &ProactiveConfig::default())
@@ -289,6 +371,173 @@ pub fn evaluate(
         .sum();
     result.makespan = span(problem.horizon_start, last_end) as f64;
     result
+}
+
+pub(crate) fn cognitive_load(task: &Task) -> f64 {
+    valid_weight(task.cognitive_load).min(1.0)
+}
+
+pub(crate) fn attention_switch(
+    profile: HumanExecutionProfile,
+    a: &Task,
+    b: &Task,
+    gap: f64,
+) -> f64 {
+    if a.context == b.context && a.project == b.project {
+        return 0.0;
+    }
+    (cognitive_load(a) + cognitive_load(b)) * (-gap.max(0.0) / profile.switch_decay()).exp()
+}
+
+pub(crate) fn fragmentation(
+    profile: HumanExecutionProfile,
+    task: &Task,
+    chunks: &[crate::model::ScheduledChunk],
+) -> f64 {
+    let load = cognitive_load(task);
+    let min = profile.effective_min(load);
+    let split_penalty = match task.split {
+        SplitPolicy::Preemptible { split_penalty, .. } => valid_weight(split_penalty),
+        SplitPolicy::NonPreemptible => 0.0,
+    };
+    let session_cost = |d: f64| {
+        let shortfall = (min - d).max(0.0);
+        let excess = (d - profile.unbroken_limit()).max(0.0);
+        (0.5 + 0.5 * load) * shortfall * (shortfall / min)
+            + load * excess * (excess / profile.ideal())
+    };
+    let mut cost = 0.0;
+    let mut session: Option<(Minute, Minute)> = None;
+    for c in chunks.iter().filter(|c| c.start < c.end) {
+        if let Some((start, end)) = session {
+            if c.start <= end {
+                session = Some((start, end.max(c.end)));
+                continue;
+            }
+            cost += session_cost(span(start, end) as f64) + load * min + split_penalty;
+        }
+        session = Some((c.start, c.end));
+    }
+    cost + session.map_or(0.0, |(s, e)| session_cost(span(s, e) as f64))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Fatigue {
+    level: f64,
+    deep: f64,
+}
+
+impl Fatigue {
+    pub(crate) fn recover(&mut self, profile: HumanExecutionProfile, idle: f64) {
+        let decay = (-idle / profile.recovery()).exp2();
+        self.level *= decay;
+        self.deep *= decay;
+    }
+
+    pub(crate) fn work(&mut self, profile: HumanExecutionProfile, minutes: f64, load: f64) -> f64 {
+        if load < 0.3 {
+            self.recover(profile, minutes * (1.0 - load / 0.3) * 0.5);
+            return 0.0;
+        }
+        let rate = load * load;
+        let deep_rate = ((load - 0.3) / 0.7).clamp(0.0, 1.0);
+        let first = if deep_rate > 0.0 {
+            ((profile.unbroken_limit() - self.deep).max(0.0) / deep_rate).min(minutes)
+        } else {
+            minutes
+        };
+        self.deep += minutes * deep_rate;
+        let ideal = profile.ideal();
+        let mut integrate = |minutes: f64, rate: f64| {
+            let from = ((self.level - ideal) / ideal).max(0.0);
+            self.level += rate * minutes;
+            let to = ((self.level - ideal) / ideal).max(0.0);
+            let excess_minutes = ((to - from) * ideal / rate).min(minutes);
+            excess_minutes * (from * from + from * to + to * to) / 3.0
+        };
+        integrate(first, rate) + integrate(minutes - first, rate * (1.0 + deep_rate))
+    }
+}
+
+fn availability(problem: &Problem, start: Minute, end: Minute) -> f64 {
+    let windows = problem.calendar.availability();
+    let i = windows.partition_point(|w| w.end <= start);
+    windows[i..]
+        .iter()
+        .take_while(|w| w.start < end)
+        .map(|w| span(w.start.max(start), w.end.min(end)).max(0) as f64)
+        .sum()
+}
+
+pub(crate) fn each_day(
+    mut start: Minute,
+    end: Minute,
+    mut part: impl FnMut(Minute, Minute, Minute),
+) {
+    while start < end {
+        let day = start.div_euclid(DAY);
+        let stop = end.min(day.saturating_add(1).saturating_mul(DAY));
+        part(day, start, stop);
+        start = stop;
+    }
+}
+
+pub(crate) fn daily_capacity(problem: &Problem, day: Minute) -> f64 {
+    availability(
+        problem,
+        day.saturating_mul(DAY).max(problem.horizon_start),
+        day.saturating_add(1)
+            .saturating_mul(DAY)
+            .min(problem.horizon_end),
+    )
+}
+
+pub(crate) fn daily_cost(load: f64, capacity: f64, profile: HumanExecutionProfile) -> f64 {
+    let excess = (load - capacity * profile.load_target()).max(0.0);
+    (load * load + excess * excess) / capacity.max(1.0)
+}
+
+fn human_execution(
+    problem: &Problem,
+    timeline: &[(Minute, Minute, usize)],
+    result: &mut ObjectiveVector,
+) {
+    let profile = problem.execution_profile;
+    let mut fatigue = Fatigue::default();
+    let mut previous: Option<(Minute, usize)> = None;
+    let mut daily = BTreeMap::<Minute, f64>::new();
+    for &(start, end, i) in timeline {
+        let task = &problem.tasks[i];
+        if let Some((last_end, last_task)) = previous.filter(|&(e, _)| e <= start) {
+            let gap = span(last_end, start) as f64;
+            result.context_switch_cost +=
+                attention_switch(profile, &problem.tasks[last_task], task, gap);
+            fatigue.recover(profile, gap);
+        }
+        let load = cognitive_load(task);
+        result.fatigue_cost += fatigue.work(profile, span(start, end) as f64, load);
+        if load > 0.0 {
+            each_day(
+                start.max(problem.horizon_start),
+                end.min(problem.horizon_end),
+                |day, s, e| {
+                    *daily.entry(day).or_default() += load * span(s, e) as f64;
+                },
+            );
+        }
+        previous = Some((end.max(previous.map_or(end, |(e, _)| e)), i));
+    }
+    if !daily.is_empty() {
+        let total_load = daily.values().sum::<f64>();
+        let capacity = availability(problem, problem.horizon_start, problem.horizon_end).max(1.0);
+        // Capacity-weighted variance includes days with availability but no work.
+        result.workload_balance_cost = (daily
+            .into_iter()
+            .map(|(day, load)| daily_cost(load, daily_capacity(problem, day), profile))
+            .sum::<f64>()
+            - total_load * total_load / capacity)
+            .max(0.0);
+    }
 }
 
 fn unavailable_minutes(calendar: &Calendar, start: Minute, end: Minute) -> i128 {
@@ -448,6 +697,7 @@ mod tests {
             tasks,
             dependencies: vec![],
             study_plans: vec![],
+            execution_profile: Default::default(),
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }
@@ -543,7 +793,7 @@ mod tests {
         assert!(o.is_feasible());
         assert_eq!(o.weighted_tardiness, 25.0);
         assert_eq!(o.risk_cvar, 15.0);
-        assert_eq!(o.context_switch_cost, 1.0);
+        assert!((o.context_switch_cost - 1.5 * (-10.0_f64 / 30.0).exp()).abs() < 1e-12);
         assert!((o.energy_alignment_loss - 9.0).abs() < 1e-12);
         assert_eq!(o.study_spacing_loss, 1500.0);
         assert_eq!(o.stability_cost, 9.0);
@@ -586,7 +836,8 @@ mod tests {
         s.tasks[0].chunks.push(ScheduledChunk { start: 8, end: 12 });
         let o = evaluate(&p, &s, None);
         assert_eq!(o.hard_violations, 2.0);
-        assert_eq!(o.context_switch_cost, 4.0);
+        assert_eq!(o.context_switch_cost, 0.0);
+        assert!(o.fragmentation_cost >= 2.0);
         assert_eq!(
             evaluate(&problem(vec![]), &Schedule::default(), None),
             ObjectiveVector::default()
@@ -608,6 +859,131 @@ mod tests {
         assert!(feasible.scalarize(&weights) < infeasible.scalarize(&weights));
         assert!(feasible.dominates(&infeasible));
         assert!(ObjectiveVector::default().scalarize(&weights) < feasible.scalarize(&weights));
+    }
+
+    #[test]
+    fn recovery_and_balanced_sessions_reduce_human_costs() {
+        let mut deep = task(1, 180);
+        deep.cognitive_load = 1.0;
+        deep.split = SplitPolicy::Preemptible {
+            min_chunk: 10,
+            max_chunk: 180,
+            split_penalty: 0.0,
+        };
+        let mut p = problem(vec![deep]);
+        p.horizon_end = 480;
+        p.calendar = Calendar::new(vec![TimeWindow { start: 0, end: 480 }], vec![]);
+        let plan = |chunks: &[(Minute, Minute)]| Schedule {
+            tasks: vec![ScheduledTask {
+                task_id: TaskId(1),
+                chunks: chunks
+                    .iter()
+                    .map(|&(start, end)| ScheduledChunk { start, end })
+                    .collect(),
+            }],
+        };
+        let marathon = evaluate(&p, &plan(&[(0, 180)]), None);
+        let with_break = plan(&[(0, 90), (105, 195)]);
+        let recovered = evaluate(&p, &with_break, None);
+        let tiny = (0..18).map(|i| (15 * i, 15 * i + 10)).collect::<Vec<_>>();
+        let fragmented = evaluate(&p, &plan(&tiny), None);
+        assert!(
+            [marathon, recovered, fragmented]
+                .iter()
+                .all(ObjectiveVector::is_feasible)
+        );
+        assert!(recovered.fatigue_cost < marathon.fatigue_cost);
+        assert!(recovered.fragmentation_cost < marathon.fragmentation_cost);
+        assert!(recovered.fragmentation_cost < fragmented.fragmentation_cost);
+        for half_life in [7.5, 30.0] {
+            p.execution_profile.recovery_half_life_min = half_life;
+            let o = evaluate(&p, &with_break, None);
+            if half_life < 15.0 {
+                assert!(o.fatigue_cost < recovered.fatigue_cost);
+            } else {
+                assert!(o.fatigue_cost > recovered.fatigue_cost);
+            }
+        }
+    }
+
+    #[test]
+    fn workload_balance_includes_available_days_without_work() {
+        let tasks = (1..=3)
+            .map(|i| {
+                let mut t = task(i, 75);
+                t.cognitive_load = 1.0;
+                t
+            })
+            .collect();
+        let mut p = problem(tasks);
+        p.horizon_end = 3 * DAY;
+        p.calendar = Calendar::new(
+            (0..3)
+                .map(|d| TimeWindow {
+                    start: d * DAY,
+                    end: d * DAY + 240,
+                })
+                .collect(),
+            vec![],
+        );
+        let spread = schedule(&[(1, 0, 75), (2, DAY, DAY + 75), (3, 2 * DAY, 2 * DAY + 75)]);
+        let crammed = schedule(&[(1, 0, 75), (2, 75, 150), (3, 150, 225)]);
+        let a = evaluate(&p, &spread, None);
+        let b = evaluate(&p, &crammed, None);
+        assert!(a.is_feasible() && b.is_feasible());
+        assert_eq!(a.workload_balance_cost, 0.0);
+        assert!(b.workload_balance_cost > a.workload_balance_cost);
+        p.execution_profile.daily_load_target_ratio = 0.95;
+        assert!(evaluate(&p, &crammed, None).workload_balance_cost < b.workload_balance_cost);
+    }
+
+    #[test]
+    fn switch_residue_decays_with_break_and_scales_with_load() {
+        let mut p = problem(vec![task(1, 20), task(2, 20)]);
+        p.tasks[1].context = ContextTag(1);
+        for t in &mut p.tasks {
+            t.cognitive_load = 1.0;
+        }
+        let adjacent = schedule(&[(1, 0, 20), (2, 20, 40)]);
+        let after_break = schedule(&[(1, 0, 20), (2, 50, 70)]);
+        let heavy = evaluate(&p, &adjacent, None).context_switch_cost;
+        let recovered = evaluate(&p, &after_break, None).context_switch_cost;
+        assert_eq!(heavy, 2.0);
+        assert!((recovered - heavy / std::f64::consts::E).abs() < 1e-12);
+        for t in &mut p.tasks {
+            t.cognitive_load = 0.2;
+        }
+        assert_eq!(evaluate(&p, &adjacent, None).context_switch_cost, 0.4);
+    }
+
+    #[test]
+    fn calibration_adapts_to_deadline_slack_uncertainty_and_study() {
+        let mut t = task(1, 20);
+        t.deadline = Some(Deadline {
+            time: 22,
+            kind: DeadlineKind::Soft,
+            tardiness_weight: 1.0,
+        });
+        let mut p = problem(vec![t]);
+        let tight = ObjectiveWeights::calibrate(&p);
+        p.tasks[0].deadline.as_mut().unwrap().time = 100;
+        let loose = ObjectiveWeights::calibrate(&p);
+        assert!(tight.weighted_tardiness > loose.weighted_tardiness);
+        p.tasks[0].duration = DurationDist::Pert {
+            optimistic: 5,
+            likely: 15,
+            pessimistic: 55,
+        };
+        let uncertain = ObjectiveWeights::calibrate(&p);
+        assert!(uncertain.risk_cvar > loose.risk_cvar);
+        let study = ObjectiveWeights::calibrate(&crate::scenarios::university_study_plan());
+        assert!(study.study_spacing > loose.study_spacing);
+        assert!(
+            ObjectiveWeights::calibrate(&problem(vec![]))
+                .criteria()
+                .iter()
+                .all(|v| v.is_finite())
+        );
     }
 
     #[test]

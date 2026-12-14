@@ -82,6 +82,7 @@ pub enum SplitPolicy {
     Preemptible {
         min_chunk: Minute,
         max_chunk: Minute,
+        /// Additional soft cost each time the task is resumed after a gap.
         split_penalty: f64,
     },
 }
@@ -634,6 +635,76 @@ impl Schedule {
     }
 }
 
+/// Soft planning preferences, not physiological limits or feasibility rules.
+///
+/// Defaults are starting points, not universal timings. The model is motivated
+/// by research on [short breaks](https://doi.org/10.1371/journal.pone.0272460)
+/// and [attention residue](https://doi.org/10.1016/j.obhdp.2009.04.002).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanExecutionProfile {
+    pub ideal_deep_session_min: Minute,
+    pub max_unbroken_deep_min: Minute,
+    /// Minimum effective deep-work session; lighter work scales toward 60% of this.
+    pub min_effective_chunk_min: Minute,
+    pub recovery_half_life_min: f64,
+    pub switch_decay_min: f64,
+    pub daily_load_target_ratio: f64,
+}
+
+impl Default for HumanExecutionProfile {
+    fn default() -> Self {
+        Self {
+            ideal_deep_session_min: 75,
+            max_unbroken_deep_min: 105,
+            min_effective_chunk_min: 25,
+            recovery_half_life_min: 15.0,
+            switch_decay_min: 30.0,
+            daily_load_target_ratio: 0.75,
+        }
+    }
+}
+
+impl HumanExecutionProfile {
+    pub(crate) fn ideal(self) -> f64 {
+        self.ideal_deep_session_min.max(1) as f64
+    }
+
+    pub(crate) fn unbroken_limit(self) -> f64 {
+        (self.max_unbroken_deep_min as f64).max(self.ideal())
+    }
+
+    pub(crate) fn effective_min(self, load: f64) -> f64 {
+        (self.min_effective_chunk_min.max(1) as f64).min(self.ideal()) * (0.6 + 0.4 * load)
+    }
+
+    pub(crate) fn recovery(self) -> f64 {
+        positive_or(
+            self.recovery_half_life_min,
+            Self::default().recovery_half_life_min,
+        )
+    }
+
+    pub(crate) fn switch_decay(self) -> f64 {
+        positive_or(self.switch_decay_min, Self::default().switch_decay_min)
+    }
+
+    pub(crate) fn load_target(self) -> f64 {
+        if self.daily_load_target_ratio.is_finite() {
+            self.daily_load_target_ratio.clamp(0.0, 1.0)
+        } else {
+            Self::default().daily_load_target_ratio
+        }
+    }
+}
+
+fn positive_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
     pub horizon_start: Minute,
@@ -642,6 +713,7 @@ pub struct Problem {
     pub dependencies: Vec<Dependency>,
     pub calendar: Calendar,
     pub study_plans: Vec<StudyPlan>,
+    pub execution_profile: HumanExecutionProfile,
 }
 
 #[cfg(test)]

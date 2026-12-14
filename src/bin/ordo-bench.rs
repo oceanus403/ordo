@@ -4,7 +4,7 @@ use ordo::baselines::{
 };
 use ordo::milp::{MilpConfig, solve_milp, solve_milp_window};
 use ordo::model::{Problem, SplitPolicy};
-use ordo::objective::{ObjectiveVector, ObjectiveWeights};
+use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::{
@@ -202,8 +202,62 @@ fn run_specialized() -> Result<(), String> {
     Ok(())
 }
 
+fn run_human_execution() -> Result<(), String> {
+    println!();
+    println!("### Human Execution & Sensitivity Analysis");
+    println!();
+    println!(
+        "| Scenario | Recovery half-life (min) | Daily load target | Fatigue | Fragmentation | Workload balance | Context switching |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|");
+    for (name, mut problem) in [
+        ("Multi-project workweek", multi_project_workweek()),
+        ("University study plan", university_study_plan()),
+    ] {
+        for (half_life, load_percent) in [(10, 65), (15, 75), (25, 85)] {
+            problem.execution_profile.recovery_half_life_min = f64::from(half_life);
+            problem.execution_profile.daily_load_target_ratio = f64::from(load_percent) / 100.0;
+            let config = SolverConfig {
+                weights: ObjectiveWeights::calibrate(&problem),
+                iterations: 16,
+                seed: BENCHMARK_SEED,
+                ..SolverConfig::default()
+            };
+            let label = || format!("{name} ({half_life} min, {load_percent}%)");
+            let edf = solve_edf(&problem).map_err(|error| format!("{} EDF: {error:?}", label()))?;
+            let edf = evaluate(&problem, &edf, None);
+            let ordo = solve(&problem, &config)
+                .map_err(|error| format!("{} Ordo: {error:?}", label()))?
+                .objective;
+            if !edf.is_feasible() || !ordo.is_feasible() {
+                return Err(format!(
+                    "{}: sensitivity comparison requires two feasible schedules",
+                    label()
+                ));
+            }
+            let pair =
+                |cost: fn(ObjectiveVector) -> f64| format!("{:.2} → {:.2}", cost(edf), cost(ordo));
+            println!(
+                "| {name} | {half_life} | {load_percent}% | {} | {} | {} | {} |",
+                pair(|o| o.fatigue_cost),
+                pair(|o| o.fragmentation_cost),
+                pair(|o| o.workload_balance_cost),
+                pair(|o| o.context_switch_cost),
+            );
+        }
+    }
+    println!();
+    println!(
+        "Cells show raw modeled costs (EDF → Ordo; lower is better). EDF is earliest deadline first. Both schedules are scored under the same profile; Ordo uses calibrated weights, 16 iterations, and a fixed seed."
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    match run_head_to_head().and_then(|()| run_specialized()) {
+    match run_head_to_head()
+        .and_then(|()| run_specialized())
+        .and_then(|()| run_human_execution())
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("ordo-bench: {error}");

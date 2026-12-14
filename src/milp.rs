@@ -147,6 +147,7 @@ fn solve_model(
                 calendar: problem.calendar.clone(),
                 dependencies: vec![],
                 study_plans: vec![],
+                execution_profile: problem.execution_profile,
             };
             if !evaluate(
                 &isolated,
@@ -484,6 +485,7 @@ mod tests {
                 vec![],
             ),
             study_plans: vec![],
+            execution_profile: Default::default(),
         }
     }
 

@@ -1,7 +1,7 @@
 use ordo::baselines::{
     MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing, solve_tabu_search,
 };
-use ordo::model::{Problem, Schedule, TaskId};
+use ordo::model::{Calendar, DurationDist, Problem, Schedule, SplitPolicy, TaskId, TimeWindow};
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
@@ -57,6 +57,81 @@ fn university_study_plan_beats_all_baselines() {
     let problem = university_study_plan();
     assert!((35..=45).contains(&problem.tasks.len()));
     beats_classic_baselines(&problem);
+}
+
+#[test]
+fn solver_can_schedule_recovery_inside_a_long_preemptible_task() {
+    let mut problem = multi_project_workweek();
+    problem.tasks.truncate(1);
+    problem.dependencies.clear();
+    problem.study_plans.clear();
+    problem.horizon_start = 0;
+    problem.horizon_end = 240;
+    problem.calendar = Calendar::new(vec![TimeWindow { start: 0, end: 240 }], vec![]);
+    let task = &mut problem.tasks[0];
+    task.fixed_start = None;
+    task.locked = false;
+    task.release = 0;
+    task.deadline = None;
+    task.progress_done = 0;
+    task.duration = DurationDist::Deterministic(180);
+    task.cognitive_load = 1.0;
+    task.split = SplitPolicy::Preemptible {
+        min_chunk: 25,
+        max_chunk: 180,
+        split_penalty: 0.0,
+    };
+    let result = solve(
+        &problem,
+        &SolverConfig {
+            iterations: 0,
+            ..SolverConfig::for_problem(&problem)
+        },
+    )
+    .unwrap();
+    let chunks = &result.schedule.tasks[0].chunks;
+    assert!(result.objective.is_feasible());
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[1].start - chunks[0].end >= 15);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| (60..=90).contains(&(chunk.end - chunk.start)))
+    );
+}
+
+#[test]
+fn calibrated_human_execution_is_valid_under_sensitivity_variants() {
+    for (name, mut problem) in [
+        ("workweek", multi_project_workweek()),
+        ("university", university_study_plan()),
+    ] {
+        let reference = solve_edf(&problem).unwrap();
+        for (half_life, target) in [(10.0, 0.65), (15.0, 0.75), (25.0, 0.85)] {
+            problem.execution_profile.recovery_half_life_min = half_life;
+            problem.execution_profile.daily_load_target_ratio = target;
+            let config = SolverConfig {
+                iterations: 16,
+                seed: BENCHMARK_SEED,
+                ..SolverConfig::for_problem(&problem)
+            };
+            let result = solve(&problem, &config).unwrap();
+            let baseline = evaluate(&problem, &reference, None);
+            let actual = result.objective;
+            assert!(actual.is_feasible() && baseline.is_feasible());
+            assert_eq!(actual, evaluate(&problem, &result.schedule, None));
+            assert!(actual.scalarize(&config.weights) <= baseline.scalarize(&config.weights));
+            eprintln!(
+                "{name} recovery={half_life} target={target}: EDF -> Ordo fatigue {:.2} -> {:.2}, fragmentation {:.2} -> {:.2}, daily load cost {:.2} -> {:.2}",
+                baseline.fatigue_cost,
+                actual.fatigue_cost,
+                baseline.fragmentation_cost,
+                actual.fragmentation_cost,
+                baseline.workload_balance_cost,
+                actual.workload_balance_cost,
+            );
+        }
+    }
 }
 
 #[test]

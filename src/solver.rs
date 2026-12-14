@@ -3,7 +3,10 @@ use crate::model::{
     Calendar, DeadlineKind, DepKind, Minute, Problem, Schedule, ScheduledChunk, ScheduledTask,
     SplitPolicy, Task, TaskId, TimeWindow,
 };
-use crate::objective::{ObjectiveVector, ObjectiveWeights, ParetoArchive, evaluate};
+use crate::objective::{
+    Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
+    daily_capacity, daily_cost, each_day, evaluate, fragmentation,
+};
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
 use crate::uncertainty::{
     ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, span, stream_seed,
@@ -38,6 +41,15 @@ impl Default for SolverConfig {
             pareto_archive_limit: 32,
             enable_exact_refinement: true,
             baseline: None,
+        }
+    }
+}
+
+impl SolverConfig {
+    pub fn for_problem(problem: &Problem) -> Self {
+        Self {
+            weights: ObjectiveWeights::calibrate(problem),
+            ..Self::default()
         }
     }
 }
@@ -106,6 +118,13 @@ struct Engine<'a> {
     base_start: Vec<Option<Minute>>,
     immovable: Vec<bool>,
     mean_duration: f64,
+}
+
+#[derive(Default)]
+struct InsertionContext {
+    by_start: Vec<(ScheduledChunk, usize)>,
+    by_end: Vec<(ScheduledChunk, usize)>,
+    daily_load: HashMap<Minute, f64>,
 }
 
 pub(crate) fn conflict(message: &str, involved_tasks: Vec<TaskId>) -> Conflict {
@@ -223,12 +242,15 @@ impl<'a> Engine<'a> {
                     .filter(|p| t.fixed_start == p.start() && valid_placement(t, &free, bounds, p))
                     .cloned()
                     .or_else(|| {
+                        let context = self.insertion_context(&layout, weights);
                         self.options(i, &layout, &free, bounds, Rule::Greedy)
                             .into_iter()
-                            .min_by(|a, b| {
-                                self.cost(i, &layout, a, weights)
-                                    .total_cmp(&self.cost(i, &layout, b, weights))
+                            .map(|p| {
+                                let score = self.cost(i, &layout, &p, weights, &context);
+                                (score, p)
                             })
+                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                            .map(|(_, p)| p)
                     })
             };
             layout[i] = Some(placement.ok_or_else(|| {
@@ -247,6 +269,27 @@ impl<'a> Engine<'a> {
             .iter()
             .map(|t| schedule.get(t.id).cloned())
             .collect()
+    }
+
+    fn insertion_context(&self, layout: &Layout, weights: &ObjectiveWeights) -> InsertionContext {
+        let mut context = InsertionContext::default();
+        for (i, p) in layout.iter().enumerate() {
+            let load = cognitive_load(&self.problem.tasks[i]);
+            for &c in p.iter().flat_map(|p| &p.chunks).filter(|c| c.start < c.end) {
+                context.by_start.push((c, i));
+                if load > 0.0 && weight(weights.workload_balance) > 0.0 {
+                    each_day(c.start, c.end, |day, s, e| {
+                        *context.daily_load.entry(day).or_default() += load * span(s, e) as f64;
+                    });
+                }
+            }
+        }
+        context.by_end.clone_from(&context.by_start);
+        context
+            .by_start
+            .sort_unstable_by_key(|(c, i)| (c.start, *i));
+        context.by_end.sort_unstable_by_key(|(c, i)| (c.end, *i));
+        context
     }
 
     fn free(&self, layout: &Layout) -> Calendar {
@@ -320,6 +363,8 @@ impl<'a> Engine<'a> {
         let task = &self.problem.tasks[i];
         let dur = task.remaining_duration();
         let rich = !rule.earliest();
+        let profile = self.problem.execution_profile;
+        let recovery = profile.recovery().ceil() as Minute;
         let mut starts = vec![
             i128::from(b.es),
             i128::from(b.ls),
@@ -331,6 +376,15 @@ impl<'a> Engine<'a> {
             }
             if let Some(deadline) = task.deadline {
                 starts.push(i128::from(deadline.time) - i128::from(dur));
+            }
+            if cognitive_load(task) >= 0.3 {
+                for window in free
+                    .availability()
+                    .iter()
+                    .filter(|w| b.es < w.end && w.start <= b.ls)
+                {
+                    starts.push(i128::from(window.start) + i128::from(recovery));
+                }
             }
             for slot in self.problem.calendar.energy_slots() {
                 for boundary in [slot.start, slot.end] {
@@ -436,6 +490,39 @@ impl<'a> Engine<'a> {
                     add(w.into_iter().map(to_chunk).collect());
                 }
             }
+            if rich
+                && min_chunk > 0
+                && max_chunk >= min_chunk
+                && cognitive_load(task) >= 0.3
+                && dur as f64 > profile.unbroken_limit()
+            {
+                let least = 1 + (dur - 1) / max_chunk;
+                let most = dur / min_chunk;
+                if most >= least.max(2) {
+                    let preferred = (dur as f64 / profile.ideal()).round() as Minute;
+                    let count = preferred.clamp(least.max(2), most);
+                    let (size, extra) = (dur / count, dur % count);
+                    for window in &windows {
+                        if window.start > b.ls {
+                            break;
+                        }
+                        let mut after = window.start;
+                        let mut sessions = Vec::new();
+                        for k in 0..count {
+                            let length = size + Minute::from(k < extra);
+                            let Some(start) = clipped.earliest_fit(after, length) else {
+                                break;
+                            };
+                            let end = start + length;
+                            sessions.push(ScheduledChunk { start, end });
+                            after = end.saturating_add(recovery);
+                        }
+                        if sessions.len() as i128 == i128::from(count) {
+                            add(sessions);
+                        }
+                    }
+                }
+            }
             if dur >= min_chunk && dur <= max_chunk {
                 for (lo, hi) in start_ranges(free, b, dur) {
                     let preferred = if rich { hi } else { lo };
@@ -493,6 +580,7 @@ impl<'a> Engine<'a> {
         layout: &Layout,
         placement: &ScheduledTask,
         weights: &ObjectiveWeights,
+        context: &InsertionContext,
     ) -> f64 {
         let t = &self.problem.tasks[i];
         let (start, end) = times(placement);
@@ -506,48 +594,91 @@ impl<'a> Engine<'a> {
             };
             (tardy(t, end), deadline_weight(t) * risk)
         });
-        let mut switches = match t.split {
-            SplitPolicy::Preemptible { split_penalty, .. } => {
-                split_penalty.max(0.0) * placement.chunks.len().saturating_sub(1) as f64
-            }
-            SplitPolicy::NonPreemptible => 0.0,
-        };
-        for piece in &placement.chunks {
-            let mut prev: Option<(Minute, usize)> = None;
-            let mut next: Option<(Minute, usize)> = None;
-            for (j, p) in layout.iter().enumerate() {
-                for c in p.iter().flat_map(|p| &p.chunks).filter(|c| c.start < c.end) {
-                    if c.end <= piece.start && prev.is_none_or(|(end, _)| end < c.end) {
-                        prev = Some((c.end, j));
+        let profile = self.problem.execution_profile;
+        let load = cognitive_load(t);
+        let mut switches = 0.0;
+        let mut fatigue_cost = 0.0;
+        let mut daily = Vec::<(Minute, f64)>::new();
+        if load > 0.0 && weight(weights.workload_balance) > 0.0 {
+            for c in &placement.chunks {
+                each_day(c.start, c.end, |day, s, e| {
+                    let added = load * span(s, e) as f64;
+                    if let Some(last) = daily.last_mut().filter(|last| last.0 == day) {
+                        last.1 += added;
+                    } else {
+                        daily.push((day, added));
                     }
-                    if c.start >= piece.end && next.is_none_or(|(start, _)| start > c.start) {
-                        next = Some((c.start, j));
-                    }
-                }
-            }
-            let switch = |j| f64::from(related_context(t, &self.problem.tasks[j]) == 0);
-            let same_session = |end: Minute, start: Minute| {
-                end.checked_sub(1).is_some_and(|before| {
-                    before.div_euclid(1440) == start.div_euclid(1440)
-                        && self
-                            .problem
-                            .calendar
-                            .is_available(before, start.saturating_add(1))
-                })
-            };
-            if let Some((at, j)) = prev.filter(|(at, _)| same_session(*at, piece.start)) {
-                switches += switch(j);
-                if let Some((to, k)) = next.filter(|(to, _)| same_session(piece.end, *to)) {
-                    switches -= f64::from(
-                        same_session(at, to)
-                            && related_context(&self.problem.tasks[j], &self.problem.tasks[k]) == 0,
-                    );
-                }
-            }
-            if let Some((_, j)) = next.filter(|(at, _)| same_session(piece.end, *at)) {
-                switches += switch(j);
+                });
             }
         }
+        for (k, piece) in placement.chunks.iter().enumerate() {
+            if piece.start >= piece.end {
+                continue;
+            }
+            let prev_index = context
+                .by_end
+                .partition_point(|(c, _)| c.end <= piece.start);
+            let prev = prev_index.checked_sub(1).map(|p| context.by_end[p]);
+            let next_index = context
+                .by_start
+                .partition_point(|(c, _)| c.start < piece.end);
+            let next = context.by_start.get(next_index).copied();
+            let own_prev = k.checked_sub(1).map(|p| placement.chunks[p]);
+            let own_next = placement.chunks.get(k + 1);
+            let prev_is_own = own_prev.is_some_and(|own| prev.is_none_or(|(p, _)| own.end > p.end));
+            let next_is_own =
+                own_next.is_some_and(|own| next.is_none_or(|(p, _)| own.start < p.start));
+            let switch = |a, b, end, start| {
+                attention_switch(
+                    profile,
+                    &self.problem.tasks[a],
+                    &self.problem.tasks[b],
+                    span(end, start) as f64,
+                )
+            };
+            if let Some((prev, j)) = prev.filter(|_| !prev_is_own) {
+                switches += switch(j, i, prev.end, piece.start);
+                if let Some((next, k)) = next {
+                    switches -= switch(j, k, prev.end, next.start);
+                }
+            }
+            if let Some((next, j)) = next.filter(|_| !next_is_own) {
+                switches += switch(i, j, piece.end, next.start);
+            }
+            let prev = if prev_is_own {
+                own_prev.map(|c| (c, i))
+            } else {
+                prev
+            };
+            let mut before = Fatigue::default();
+            if let Some((prev, j)) = prev {
+                before.work(
+                    profile,
+                    span(prev.start, prev.end) as f64,
+                    cognitive_load(&self.problem.tasks[j]),
+                );
+                before.recover(profile, span(prev.end, piece.start) as f64);
+            }
+            let mut after = before;
+            fatigue_cost += after.work(profile, span(piece.start, piece.end) as f64, load);
+            if let Some((next, j)) = next.filter(|_| !next_is_own) {
+                before.recover(profile, span(piece.start, next.start) as f64);
+                after.recover(profile, span(piece.end, next.start) as f64);
+                let next_load = cognitive_load(&self.problem.tasks[j]);
+                let next_minutes = span(next.start, next.end) as f64;
+                fatigue_cost += after.work(profile, next_minutes, next_load)
+                    - before.work(profile, next_minutes, next_load);
+            }
+        }
+        let workload = daily
+            .into_iter()
+            .map(|(day, added)| {
+                let existing = context.daily_load.get(&day).copied().unwrap_or(0.0);
+                let capacity = daily_capacity(self.problem, day);
+                daily_cost(existing + added, capacity, profile)
+                    - daily_cost(existing, capacity, profile)
+            })
+            .sum::<f64>();
         let study = self
             .problem
             .study_plans
@@ -600,6 +731,9 @@ impl<'a> Engine<'a> {
             + weight(weights.study_spacing) * study
             + weight(weights.stability) * drift
             + weight(weights.makespan) * makespan
+            + weight(weights.fatigue) * fatigue_cost
+            + weight(weights.fragmentation) * fragmentation(profile, t, &placement.chunks)
+            + weight(weights.workload_balance) * workload
     }
 
     fn energy(&self, i: usize, placement: &ScheduledTask) -> f64 {
@@ -680,6 +814,7 @@ impl<'a> Engine<'a> {
             .collect();
         while !pending.is_empty() && !budget.expired() {
             let free = self.free(layout);
+            let context = (!early).then(|| self.insertion_context(layout, weights));
             let mut ranked: Vec<_> = pending
                 .iter()
                 .map(|&i| {
@@ -715,12 +850,10 @@ impl<'a> Engine<'a> {
                     continue;
                 };
                 let mut opts = self.options(i, layout, &free, b, rule);
-                if early {
-                    opts.sort_unstable_by_key(|p| (p.start(), p.end()));
-                } else {
+                if let Some(context) = &context {
                     let mut scored: Vec<_> = opts
                         .into_iter()
-                        .map(|p| (self.cost(i, layout, &p, weights), p))
+                        .map(|p| (self.cost(i, layout, &p, weights, context), p))
                         .collect();
                     scored.sort_by(|(a, p), (b, q)| {
                         a.total_cmp(b).then_with(|| p.start().cmp(&q.start()))
@@ -737,6 +870,8 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     opts = scored.into_iter().map(|(_, p)| p).collect();
+                } else {
+                    opts.sort_unstable_by_key(|p| (p.start(), p.end()));
                 }
                 if let Some(p) = opts.into_iter().next() {
                     choice = Some((k, p));
@@ -1330,7 +1465,8 @@ fn destroy(
             let mut scores = HashMap::new();
             for &i in eligible {
                 let score = if let Some(p) = remainder[i].take() {
-                    let score = engine.cost(i, &remainder, &p, weights);
+                    let context = engine.insertion_context(&remainder, weights);
+                    let score = engine.cost(i, &remainder, &p, weights, &context);
                     remainder[i] = Some(p);
                     score
                 } else {
@@ -2093,6 +2229,7 @@ mod tests {
             tasks,
             dependencies: vec![],
             study_plans: vec![],
+            execution_profile: Default::default(),
             calendar: Calendar::new(
                 vec![TimeWindow {
                     start: horizon_start,

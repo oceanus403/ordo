@@ -497,6 +497,7 @@ mod tests {
             horizon_end: 40,
             dependencies: vec![],
             study_plans: vec![],
+            execution_profile: Default::default(),
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 40 }], vec![]),
         }
     }

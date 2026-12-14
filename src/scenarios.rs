@@ -63,6 +63,7 @@ fn blank(horizon_end: Minute, calendar: Calendar) -> Problem {
         dependencies: vec![],
         calendar,
         study_plans: vec![],
+        execution_profile: Default::default(),
     }
 }
 
