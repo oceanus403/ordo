@@ -2122,6 +2122,23 @@ pub(crate) fn buffered_deadline(
     None
 }
 
+pub(crate) fn capacity_gated_deadline(
+    free: &Calendar,
+    task: &Task,
+    due: Minute,
+    reserve: Minute,
+    headroom: f64,
+) -> Option<Minute> {
+    let reserve = (reserve as f64 * headroom).floor() as Minute;
+    let target = buffered_deadline(free, task.release, due, reserve)?;
+    let usable = free
+        .availability()
+        .iter()
+        .map(|w| span(w.start.max(task.release), w.end.min(target)).max(0))
+        .sum::<i128>();
+    (usable >= i128::from(task.remaining_duration())).then_some(target)
+}
+
 fn propagate_right_shift(
     engine: &Engine<'_>,
     mut layout: Layout,

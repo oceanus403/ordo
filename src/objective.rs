@@ -408,6 +408,24 @@ pub(crate) fn recovery_reserve(task: &Task, profile: HumanExecutionProfile) -> M
     (fraction * buffer as f64 + profile.recovery() * cognitive_load(task)).ceil() as Minute
 }
 
+pub(crate) fn recovery_headroom(problem: &Problem, end: Minute, deadline_prefix: bool) -> f64 {
+    let capacity = availability(problem, problem.horizon_start, end);
+    if capacity <= 0.0 {
+        return 0.0;
+    }
+    let demand = problem
+        .tasks
+        .iter()
+        .filter(|t| {
+            !deadline_prefix
+                || t.deadline.is_some_and(|due| due.time <= end)
+                || t.fixed_start.is_some_and(|start| start < end)
+        })
+        .map(|t| t.remaining_duration() as f64)
+        .sum::<f64>();
+    (1.0 - demand / capacity).max(0.0)
+}
+
 pub(crate) fn attention_switch(
     profile: HumanExecutionProfile,
     a: &Task,

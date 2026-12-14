@@ -10,7 +10,7 @@ use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
-    study_adaptive_ablation, study_execution,
+    study_adaptive_ablation, study_adaptive_controller, study_adaptive_factorial, study_execution,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
@@ -20,6 +20,7 @@ use ordo::scenarios::{
 };
 use ordo::solver::{SolverConfig, solve, solve_edf};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
+use rayon::prelude::*;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ const BUDGET_MS: u64 = 400;
 const ITERATION_CAP: usize = 10_000;
 const ORIGINAL_UTILIZATIONS: [u32; 6] = [42, 50, 58, 63, 69, 74];
 const HELD_OUT_WORKLOADS: [(u64, u32); 4] = [(2047, 46), (3253, 56), (4787, 66), (6131, 76)];
+const FRESH_WORKLOADS: [(u64, u32); 4] = [(10037, 44), (12239, 53), (15413, 67), (18217, 78)];
 
 fn score(objective: &ObjectiveVector, weights: &ObjectiveWeights) -> String {
     format!(
@@ -666,9 +668,116 @@ fn run_ablation() -> Result<(), String> {
     Ok(())
 }
 
+fn run_factorial() -> Result<(), String> {
+    let config = ExecutionSimConfig::default();
+    let original: Vec<_> = config
+        .seeds
+        .iter()
+        .copied()
+        .zip(ORIGINAL_UTILIZATIONS)
+        .collect();
+    let cohorts = [
+        ("Original", original.as_slice()),
+        ("Held-out", HELD_OUT_WORKLOADS.as_slice()),
+        ("Fresh out-of-sample", FRESH_WORKLOADS.as_slice()),
+    ];
+    println!("### 2³ factorial: Reserve × Stability × Bias EMA\n");
+    println!(
+        "Midday recovery and PERT continuation are fixed; time-limited exact refinement is disabled."
+    );
+    println!(
+        "Effects are per-workload averages. Main effects are on minus off; interactions are differences of differences.\n"
+    );
+    println!(
+        "| Cohort | Effect | Δ on time | Δ weighted tardiness | Δ pathological splits | Δ daily workload CV | Δ longest continuous work (min) |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|");
+    for (cohort, seeds) in &cohorts[..2] {
+        let rows: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, percent)| {
+                study_adaptive_factorial(seed, f64::from(percent) / 100.0, &config)
+            })
+            .collect();
+        for (mask, effect) in [
+            (1_u32, "Reserve"),
+            (2, "Stability"),
+            (4, "Bias EMA"),
+            (3, "Reserve × Stability"),
+            (5, "Reserve × Bias EMA"),
+            (6, "Stability × Bias EMA"),
+            (7, "Reserve × Stability × Bias EMA"),
+        ] {
+            let mut contrast = [0.0; 5];
+            for row in &rows {
+                for (cell, outcome) in row.iter().enumerate() {
+                    let off = ((cell as u32 ^ mask) & mask).count_ones();
+                    let sign = if off.is_multiple_of(2) { 1.0 } else { -1.0 };
+                    for (total, value) in contrast.iter_mut().zip([
+                        outcome.on_time_tasks as f64,
+                        outcome.cumulative_weighted_tardiness,
+                        outcome.pathological_short_splits as f64,
+                        outcome.daily_workload_cv,
+                        outcome.longest_continuous_work as f64,
+                    ]) {
+                        *total += sign * value;
+                    }
+                }
+            }
+            let divisor = (rows.len() * (8 >> mask.count_ones())) as f64;
+            let [on_time, tardiness, splits, cv, longest] = contrast.map(|delta| delta / divisor);
+            println!(
+                "| {cohort} | {effect} | {on_time:+.3} | {tardiness:+.3} | {splits:+.3} | {cv:+.6} | {longest:+.3} |"
+            );
+        }
+    }
+
+    println!("\n### Paired adaptive-policy comparison\n");
+    println!(
+        "Counts and tardiness are pooled, daily workload CV is averaged across seeds, and longest work is the cohort maximum.\n"
+    );
+    println!(
+        "| Cohort | Policy | On time | Weighted tardiness | Pathological split episodes | Mean daily workload CV | Longest continuous work (min) |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|");
+    for (cohort, seeds) in cohorts {
+        let rows: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, percent)| {
+                study_adaptive_controller(seed, f64::from(percent) / 100.0, &config)
+            })
+            .collect();
+        let Some(first) = rows.first() else {
+            continue;
+        };
+        for (index, (label, _)) in first.iter().enumerate() {
+            let outcomes = || rows.iter().map(|row| &row[index].1);
+            println!(
+                "| {cohort} | {label} | {}/{} | {:.0} | {} | {:.3} | {} |",
+                outcomes().map(|o| o.on_time_tasks).sum::<usize>(),
+                outcomes().map(|o| o.deadlined_tasks).sum::<usize>(),
+                outcomes()
+                    .map(|o| o.cumulative_weighted_tardiness)
+                    .sum::<f64>(),
+                outcomes()
+                    .map(|o| o.pathological_short_splits)
+                    .sum::<usize>(),
+                outcomes().map(|o| o.daily_workload_cv).sum::<f64>() / rows.len() as f64,
+                outcomes()
+                    .map(|o| o.longest_continuous_work)
+                    .max()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let result = if arguments.iter().any(|arg| arg == "--ablation") {
+    let result = if arguments.iter().any(|arg| arg == "--factorial") {
+        run_factorial()
+    } else if arguments.iter().any(|arg| arg == "--ablation") {
         run_ablation()
     } else if arguments.iter().any(|arg| arg == "--generalization") {
         run_generalization()

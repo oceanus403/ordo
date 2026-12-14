@@ -49,12 +49,16 @@ pub struct RescheduleResult {
 /// task once, using its original, unadjusted estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BiasTracker {
-    factor: f64,
+    ema: f64,
+    observations: usize,
 }
 
 impl Default for BiasTracker {
     fn default() -> Self {
-        Self { factor: 1.0 }
+        Self {
+            ema: 1.0,
+            observations: 0,
+        }
     }
 }
 
@@ -62,16 +66,26 @@ impl BiasTracker {
     pub fn observe(&mut self, estimated: Minute, realized: Minute) {
         if estimated > 0 && realized > 0 {
             let observation = (realized as f64 / estimated as f64).clamp(0.85, 1.5);
-            self.factor += 0.2 * (observation - self.factor);
+            self.ema += 0.2 * (observation - self.ema);
+            self.observations = self.observations.saturating_add(1);
         }
     }
 
     pub fn factor(self) -> f64 {
-        self.factor
+        let n = self.observations as f64;
+        1.0 + n / (n + 3.0) * (self.ema - 1.0)
     }
 
     pub fn adjust(self, duration: DurationDist) -> DurationDist {
-        let scale = |minutes: Minute| (minutes as f64 * self.factor).round() as Minute;
+        self.adjust_by(duration, self.factor())
+    }
+
+    pub(crate) fn adjust_legacy(self, duration: DurationDist) -> DurationDist {
+        self.adjust_by(duration, self.ema)
+    }
+
+    fn adjust_by(self, duration: DurationDist, factor: f64) -> DurationDist {
+        let scale = |minutes: Minute| (minutes as f64 * factor).round() as Minute;
         match duration {
             DurationDist::Deterministic(minutes) => DurationDist::Deterministic(scale(minutes)),
             DurationDist::Pert {
@@ -491,6 +505,34 @@ pub(crate) fn relaxed_stability(
     stability / (1.0 + pressure)
 }
 
+pub(crate) fn deadline_stress_stability(
+    problem: &Problem,
+    stability: f64,
+    weights: &ObjectiveWeights,
+    projection: &Schedule,
+    objective: &ObjectiveVector,
+) -> f64 {
+    let mut deadlines = 0;
+    let mut threatened = 0;
+    for task in &problem.tasks {
+        if let Some(due) = task.deadline {
+            deadlines += 1;
+            threatened += usize::from(
+                projection
+                    .get(task.id)
+                    .and_then(ScheduledTask::end)
+                    .is_none_or(|end| end > due.time),
+            );
+        }
+    }
+    if threatened == 0 {
+        return stability;
+    }
+    let pressure = weights.weighted_tardiness.max(0.0) * objective.weighted_tardiness
+        + threatened as f64 / deadlines as f64;
+    stability / (1.0 + pressure)
+}
+
 pub fn reschedule(
     problem: &Problem,
     baseline: &Schedule,
@@ -545,9 +587,11 @@ pub fn reschedule(
     }
     let config = SolverConfig {
         weights: ObjectiveWeights {
-            stability: relaxed_stability(
+            stability: deadline_stress_stability(
+                &working,
                 stability_weight,
                 &ObjectiveWeights::calibrate(&working),
+                &repaired.0,
                 &repaired.1,
             ),
             ..*weights

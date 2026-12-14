@@ -192,3 +192,38 @@ Full cut weighted tardiness by **41.2% on the original workloads** and **40.2% o
 | Longest continuous work (min) | 285 → 277 | 221 → 261 |
 
 Full made daily loads more even but did not preserve every workload metric: both cohorts had more split episodes, and the longest held-out stretch grew by 40 minutes. No tested variant avoided all workload regressions in both cohorts.
+
+### Factorial interactions and fresh out-of-sample replay
+
+```sh
+cargo run --release --bin ordo-bench -- --factorial
+```
+
+The 2³ design runs all eight combinations of **anticipatory reserve**, **dynamic stability relaxation**, and **duration-bias EMA** on the six original and four held-out workloads. Midday recovery and continuation of PERT estimates for in-progress work stay enabled, and time-limited exact refinement is disabled. Main effects are on-minus-off averages; interactions measure how one effect changes when another mechanism is enabled. The table shows changes per workload; lower tardiness and fewer splits are better.
+
+| Effect | Original: Δ on time | Original: Δ weighted tardiness | Original: Δ splits | Held-out: Δ on time | Held-out: Δ weighted tardiness | Held-out: Δ splits |
+|---|---:|---:|---:|---:|---:|---:|
+| Reserve | −0.75 | −9,415 | −0.83 | +1.00 | +14,877 | −3.00 |
+| Stability | −2.50 | +1,394 | −1.42 | +1.25 | −14,845 | −1.13 |
+| Bias EMA | **+13.25** | **−125,965** | **−45.25** | **+8.38** | **−182,836** | **−47.00** |
+| Reserve × Stability | −0.67 | +14,009 | +3.00 | +1.75 | −36,685 | +4.50 |
+| Reserve × Bias EMA | −5.17 | +49,136 | +7.33 | +1.00 | +47,133 | −6.25 |
+| Stability × Bias EMA | −1.00 | +2,229 | +6.83 | +4.00 | −26,945 | −1.50 |
+
+**Bias EMA was the strongest and most consistent driver of deadline satisfaction and fewer pathological splits.** Reserve × Bias EMA was antagonistic on tardiness in both cohorts: adding reserve weakened the EMA's tardiness benefit by about 49,136 weighted minutes per original workload and 47,133 per held-out workload. The contrasts are positive because the metric is tardiness, a cost. The on-time-count interaction changed sign, so the result does not imply that reserve always hurts deadlines. The CLI also reports daily workload CV, longest continuous work, and the three-way interaction.
+
+The paired policy comparison adds four fresh workloads: seed 10037 at 44% utilization, 12239 at 53%, 15413 at 67%, and 18217 at 78%. `Legacy` is the pre-recovery adaptive replay, `StaticFull` is the full policy from the preceding ablation, and `StateAdaptive` tapers reserve as capacity fills, shrinks early bias estimates toward 1.0, relaxes stability under deadline pressure, and checks midday repairs against a feasible right-shift alternative for fragmentation and insufficient breaks.
+
+| Cohort | Policy | On time | Weighted tardiness | Pathological split episodes | Mean daily workload CV | Longest continuous work (min) |
+|---|---|---:|---:|---:|---:|---:|
+| Original | Legacy | 194/461 | 2,727,259 | 428 | .322 | 285 |
+| Original | StaticFull | 230/461 | 1,604,719 | 453 | .240 | 277 |
+| Original | StateAdaptive | 241/461 | 1,623,974 | 451 | .218 | 271 |
+| Held-out | Legacy | 103/328 | 3,196,993 | 273 | .334 | 221 |
+| Held-out | StaticFull | 144/328 | 1,911,669 | 294 | .277 | 261 |
+| Held-out | StateAdaptive | 120/328 | 2,063,039 | 300 | .315 | 285 |
+| Fresh out-of-sample | Legacy | 123/318 | 2,193,180 | 262 | .289 | 207 |
+| Fresh out-of-sample | StaticFull | 171/318 | 1,468,477 | 215 | .259 | 272 |
+| Fresh out-of-sample | StateAdaptive | 151/318 | 1,556,968 | 270 | .265 | 200 |
+
+**StaticFull remains the default AdaptiveOrdo replay policy.** It had lower weighted tardiness in all three cohorts and more on-time completions in both out-of-sample cohorts than StateAdaptive. StateAdaptive improved on Legacy's deadline outcomes in every cohort and shortened the longest fresh stretch by 72 minutes versus StaticFull, but produced more splits on both out-of-sample cohorts and lengthened the longest held-out stretch. It remains available for paired evaluation through `--factorial`.

@@ -11,7 +11,8 @@ use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
-    solve_clairvoyant, study_adaptive_ablation, study_execution,
+    solve_clairvoyant, study_adaptive_ablation, study_adaptive_controller,
+    study_adaptive_factorial, study_execution,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
@@ -21,6 +22,7 @@ use ordo::scenarios::{
 };
 use ordo::solver::{SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
+use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -240,6 +242,138 @@ fn adaptive_ablation_study() {
 }
 
 #[test]
+#[ignore = "runs 80 paired 12-day release replays"]
+fn adaptive_factorial_study() {
+    let config = ExecutionSimConfig::default();
+    eprintln!("cohort,contrast,on_time,tardiness,splits,cv,longest");
+    for (cohort, seeds) in [
+        ("original", ORIGINAL_WORKLOADS.as_slice()),
+        ("held_out", HELD_OUT_WORKLOADS.as_slice()),
+    ] {
+        let rows: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, utilization)| {
+                (seed, study_adaptive_factorial(seed, utilization, &config))
+            })
+            .collect();
+        let mut means = [[0.0; 5]; 8];
+        for (seed, outcomes) in rows {
+            for (cell, x) in outcomes.into_iter().enumerate() {
+                assert!(x.history_preserved, "{seed}, {cell}");
+                for (total, value) in means[cell].iter_mut().zip(factorial_metrics(&x)) {
+                    *total += value / seeds.len() as f64;
+                }
+            }
+        }
+        for (cell, [on_time, tardiness, splits, cv, longest]) in means.into_iter().enumerate() {
+            eprintln!(
+                "{cohort},cell_{cell:03b},{on_time:.3},{tardiness:.3},{splits:.3},{cv:.6},{longest:.3}"
+            );
+        }
+        for (mask, label) in [
+            (1, "reserve"),
+            (2, "stability"),
+            (4, "bias"),
+            (3, "reserve*stability"),
+            (5, "reserve*bias"),
+            (6, "stability*bias"),
+        ] {
+            let [on_time, tardiness, splits, cv, longest] = factorial_contrast(&means, mask);
+            eprintln!(
+                "{cohort},{label},{on_time:.3},{tardiness:.3},{splits:.3},{cv:.6},{longest:.3}"
+            );
+        }
+    }
+}
+
+const ORIGINAL_WORKLOADS: [(u64, f64); 6] = [
+    (101, 0.42),
+    (307, 0.50),
+    (509, 0.58),
+    (701, 0.63),
+    (907, 0.69),
+    (1103, 0.74),
+];
+const HELD_OUT_WORKLOADS: [(u64, f64); 4] =
+    [(2047, 0.46), (3253, 0.56), (4787, 0.66), (6131, 0.76)];
+const FRESH_WORKLOADS: [(u64, f64); 4] =
+    [(10037, 0.44), (12239, 0.53), (15413, 0.67), (18217, 0.78)];
+
+#[test]
+#[ignore = "runs 42 paired 12-day release replays"]
+fn state_adaptive_generalization_study() {
+    let config = ExecutionSimConfig::default();
+    eprintln!("cohort,seed,policy,on_time,deadlines,tardiness,splits,cv,longest");
+    for (cohort, seeds) in [
+        ("original", ORIGINAL_WORKLOADS.as_slice()),
+        ("held_out", HELD_OUT_WORKLOADS.as_slice()),
+        ("fresh", FRESH_WORKLOADS.as_slice()),
+    ] {
+        let rows: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, utilization)| {
+                (seed, study_adaptive_controller(seed, utilization, &config))
+            })
+            .collect();
+        for (seed, outcomes) in rows {
+            let deadlines = outcomes[0].1.deadlined_tasks;
+            for (label, x) in outcomes {
+                assert!(x.history_preserved, "{seed}, {label}");
+                assert_eq!(deadlines, x.deadlined_tasks, "{seed}, {label}");
+                eprintln!(
+                    "{cohort},{seed},{label},{},{deadlines},{:.0},{},{:.6},{}",
+                    x.on_time_tasks,
+                    x.cumulative_weighted_tardiness,
+                    x.pathological_short_splits,
+                    x.daily_workload_cv,
+                    x.longest_continuous_work
+                );
+            }
+        }
+    }
+}
+
+fn factorial_metrics(x: &ExecutionOutcome) -> [f64; 5] {
+    [
+        x.on_time_tasks as f64,
+        x.cumulative_weighted_tardiness,
+        x.pathological_short_splits as f64,
+        x.daily_workload_cv,
+        x.longest_continuous_work as f64,
+    ]
+}
+
+fn factorial_contrast(means: &[[f64; 5]; 8], mask: usize) -> [f64; 5] {
+    // Main effects are on minus off; interactions are differences of those differences.
+    std::array::from_fn(|metric| {
+        means
+            .iter()
+            .enumerate()
+            .map(|(cell, values)| {
+                if ((cell ^ mask) & mask).count_ones().is_multiple_of(2) {
+                    values[metric]
+                } else {
+                    -values[metric]
+                }
+            })
+            .sum::<f64>()
+            / (8 >> mask.count_ones()) as f64
+    })
+}
+
+#[test]
+fn factorial_effects_distinguish_main_effects_from_interactions() {
+    let means = std::array::from_fn(|cell| {
+        let (reserve, bias) = ((cell & 1) as f64, ((cell >> 2) & 1) as f64);
+        [10.0 + 2.0 * reserve + 4.0 * reserve * bias; 5]
+    });
+    assert_eq!(factorial_contrast(&means, 1), [4.0; 5]);
+    assert_eq!(factorial_contrast(&means, 2), [0.0; 5]);
+    assert_eq!(factorial_contrast(&means, 5), [4.0; 5]);
+    assert_eq!(factorial_contrast(&[[0.0; 5]; 8], 5), [0.0; 5]);
+}
+
+#[test]
 fn execution_audit_keeps_the_original_task_cohort_and_matches_lost_capacity() {
     let config = ExecutionSimConfig {
         days: 1,
@@ -310,7 +444,9 @@ fn bias_learning_ignores_invalid_samples_and_scales_nominal_estimates() {
     bias.observe(0, 130);
     bias.observe(100, 0);
     assert_eq!(bias.factor(), 1.0);
-    for _ in 0..20 {
+    bias.observe(100, 125);
+    assert!((bias.factor() - 1.0125).abs() < 1e-12);
+    for _ in 0..200 {
         bias.observe(100, 125);
     }
     assert_eq!(
