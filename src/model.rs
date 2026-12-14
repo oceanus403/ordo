@@ -93,6 +93,8 @@ pub struct Task {
     pub name: String,
     pub project: Option<ProjectId>,
     pub context: ContextTag,
+    /// Baseline task effort or, for other activities, elapsed duration.
+    /// Task effort assumes normal human performance, not a fatigue-free machine.
     pub duration: DurationDist,
     /// Optional bounds on total activity minutes, including progress already made.
     pub duration_bounds: Option<(Minute, Minute)>,
@@ -857,12 +859,16 @@ impl HolisticProfile {
         }
     }
 
-    /// Smooth 24-hour alertness proxy: diurnal harmonic with a post-peak dip.
+    /// Relative alertness, normalized to 1 near the preferred daytime peak.
     pub fn circadian_alertness(&self, minute_of_day: Minute) -> f64 {
         let delta = minute_of_day.rem_euclid(DAY) - self.chronotype_peak_min.rem_euclid(DAY);
         let phase = delta as f64 * std::f64::consts::TAU / DAY as f64;
         let dip_phase = phase - std::f64::consts::TAU * 240.0 / DAY as f64;
-        (0.65 + 0.35 * phase.cos() - 0.13 * ((dip_phase.cos() - 1.0) * 12.0).exp()).clamp(0.25, 1.0)
+        let peak_shoulder = (std::f64::consts::TAU * 30.0 / DAY as f64).cos();
+        let daily_loss = (peak_shoulder - phase.cos()).max(0.0) / (1.0 + peak_shoulder);
+        let afternoon_dip = (12.0 * (dip_phase.cos() - 1.0)).exp();
+        let dip_weight = daily_loss / (daily_loss + 0.02);
+        (1.0 - 0.23 * daily_loss.powf(2.25) - 0.025 * dip_weight * afternoon_dip).max(0.77)
     }
 
     pub(crate) fn bedtime_distance(&self, minute: Minute) -> Minute {

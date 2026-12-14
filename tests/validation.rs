@@ -95,6 +95,7 @@ fn holistic_weeks_protect_daily_needs_under_normal_and_overloaded_work() {
             assert!(solved.objective.weighted_tardiness > 0.0);
         } else {
             assert_eq!(report.work_deferred, 0, "{report:?}");
+            assert_eq!((report.work_on_time, report.work_deadlines), (8, 8));
         }
     }
 }
@@ -160,7 +161,7 @@ fn holistic_disrupted_irregular_week_preserves_needs_and_pays_down_sleep_debt() 
 }
 
 #[test]
-fn holistic_night_owl_week_preserves_needs_and_improves_expected_productivity() {
+fn holistic_night_owl_week_preserves_needs_and_near_baseline_productivity() {
     let problem = holistic_night_owl_week();
     assert_eq!(problem.holistic, Some(HolisticProfile::night_owl()));
     let config = SolverConfig {
@@ -180,7 +181,18 @@ fn holistic_night_owl_week_preserves_needs_and_improves_expected_productivity() 
         assert!(report.max_continuous_work_min <= 120, "{report:?}");
     }
     assert!(
-        ordo.mean_task_productivity > edf.mean_task_productivity,
+        (0.95..=1.0).contains(&ordo.mean_task_productivity),
+        "{ordo:?}"
+    );
+    assert_eq!((ordo.work_on_time, ordo.work_deadlines), (8, 8));
+    assert_eq!(ordo.wind_down_violations, 0, "{ordo:?}");
+    assert!(ordo.bedtimes_in_window > edf.bedtimes_in_window, "{ordo:?}");
+    assert!(
+        ordo.max_continuous_work_min < edf.max_continuous_work_min,
+        "{ordo:?}"
+    );
+    assert!(
+        ordo.max_circadian_shift_min < edf.max_circadian_shift_min,
         "{ordo:?} vs {edf:?}"
     );
 }

@@ -57,6 +57,10 @@ With `problem.holistic = Some(HolisticProfile::default())`, Ordo can place the w
 
 [`HolisticProfile`](src/model.rs) and [`src/physiology.rs`](src/physiology.rs) model the interaction of sleep and waking activities across multiple days. Inspired by [Borbély et al.'s two-process sleep model](https://doi.org/10.1111/jsr.12371), the model carries sleep debt across nights (Process S), lets catch-up sleep pay it down, and shifts the circadian alertness curve in response to irregular bedtimes (Process C). Expected task productivity combines circadian alignment, sleep debt, waking time since the last meal, and acute fatigue. Fatigue decays during breaks, faster during scheduled recovery, and resets on sleep. The objective scores expected productive minutes lost alongside bedtime regularity, wind-down, meal cadence, and discretionary shortfalls.
 
+Task duration measures baseline human effort; sleep, meals, and other non-task activities use elapsed minutes. Rested, fed, circadian-aligned work starts at productivity **1.0**, so 60 minutes of baseline effort can take exactly 60 wall-clock minutes. The default sleep-debt multiplier is about 0.95 at one hour of debt, 0.85 at three, and 0.71 at seven; circadian alertness bottoms out at about 0.77 in biological night. [Van Dongen et al.](https://doi.org/10.1093/sleep/26.2.117) and [Belenky et al.](https://doi.org/10.1046/j.1365-2869.2003.00337.x) support dose-dependent sleep-restriction effects, not a universal mapping from sleep debt to task throughput. Meal-gap and fatigue losses are bounded planning assumptions; the [fasting](https://doi.org/10.1037/bul0000492) and [micro-break](https://doi.org/10.1371/journal.pone.0272460) meta-analyses do not establish a universal loss of cognitive performance.
+
+The calibrated holistic objective scores sleep debt, bedtime, wind-down, meal cadence, and discretionary shortfalls separately from lost work output; it does not also charge legacy energy alignment or fatigue. Hard feasibility still comes first. Among feasible schedules, the default `protect_work_deadlines` tier prefers meeting all nominal work deadlines in the horizon to missing any. Within each tier, weighted tardiness, including forecast delay, still trades off with well-being and other soft costs. This controls which schedules the search prefers, not whether it can find every feasible schedule.
+
 Personalize the profile with `sleep_debt_sensitivity`, `circadian_rigidity`, and `meal_sensitivity`. The `early_bird()` preset peaks at 09:00 with a 21:30–22:45 bedtime window; `night_owl()` peaks at 14:30 with a 00:00–01:30 window. `Calendar::full_24h_with_circadian` creates a full-day calendar with the chosen alertness curve. `materialize_daily_needs` creates sleep, meal, recovery, and leisure activities with flexible start times.
 
 Set `Task::duration_bounds = Some((min_minutes, max_minutes))` to make an activity elastic. Ordo can, for example, extend sleep from a 420-minute minimum to 540 minutes to repay debt, or adjust recovery or leisure to fit around fixed commitments. Local search changes timing and duration together and evaluates each move against the coupled objective. Bounds are hard; exact durations remain the default, and the standalone HiGHS backend does not optimize elastic activities. Holistic scheduling is off by default. The physiological coefficients and productivity scores are planning approximations, not clinical predictions or medical advice.
@@ -279,16 +283,16 @@ EDF and Ordo use the same hard constraints and protection tiers within each scen
 
 | Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total | Mean expected productivity | Max / final sleep debt (min) | Max circadian shift (min) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Professional | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 390 | 0 | 60.0 | 120 | 8/8 | 0/11 | 58.6% | 0 / 0 | 136 |
-| Professional | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 8/8 | 0/11 | 62.2% | 0 / 0 | 16 |
-| Overloaded | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 360 | 0 | 60.0 | 120 | 12/19 | 5/22 | 48.9% | 0 / 0 | 136 |
-| Overloaded | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 11/19 | 5/22 | 51.5% | 0 / 0 | 28 |
-| Disrupted/Irregular | EDF | 7.0 / 7.0 | 7/7 | 0/6 | 21/21 | 0 | 465 | 0 | 45.0 | 120 | 12/19 | 5/22 | 36.6% | 420 / 420 | 73 |
-| Disrupted/Irregular | Ordo | 7.0 / 8.1 | 7/7 | 3/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 11/19 | 5/22 | 48.2% | 180 / 0 | 73 |
-| Night-Owl | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 300 | 0 | 60.0 | 120 | 8/8 | 0/11 | 62.4% | 0 / 0 | 136 |
-| Night-Owl | Ordo | 8.0 / 8.0 | 7/7 | 5/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 5/8 | 0/11 | 65.3% | 0 / 0 | 48 |
+| Professional | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 390 | 0 | 60.0 | 120 | 8/8 | 0/11 | 98.4% | 0 / 0 | 136 |
+| Professional | Ordo | 8.0 / 8.0 | 7/7 | 5/6 | 21/21 | 0 | 435 | 0 | 60.0 | 110 | 8/8 | 0/11 | 98.4% | 0 / 0 | 39 |
+| Overloaded | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 360 | 0 | 60.0 | 120 | 12/19 | 5/22 | 94.4% | 0 / 0 | 136 |
+| Overloaded | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 12/19 | 5/22 | 95.4% | 0 / 0 | 12 |
+| Disrupted/Irregular | EDF | 7.0 / 7.0 | 7/7 | 0/6 | 21/21 | 0 | 465 | 0 | 45.0 | 120 | 12/19 | 5/22 | 77.4% | 420 / 420 | 73 |
+| Disrupted/Irregular | Ordo | 7.0 / 8.1 | 7/7 | 3/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 11/19 | 5/22 | 91.7% | 180 / 0 | 73 |
+| Night-Owl | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 300 | 0 | 60.0 | 120 | 8/8 | 0/11 | 99.6% | 0 / 0 | 136 |
+| Night-Owl | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 115 | 8/8 | 0/11 | 99.1% | 0 / 0 | 37 |
 
-Both solvers protected all seven nights and 21 essential meals in every fixture. Ordo improved modeled productivity on all four weeks. In the disrupted/irregular week it repaid all 180 minutes of peak sleep debt by the end of the week; EDF finished with 420 minutes of debt. The productivity gains did not translate into better deadline counts: Ordo finished one fewer item on time in each overloaded fixture and three fewer in the night-owl week, even though both solvers completed all night-owl work. The night-owl meal gap also grew from 300 to 360 minutes. Meal cadence and wind-down remain soft preferences, not guarantees.
+Both solvers protected all seven nights and 21 essential meals in every fixture. Ordo meets all eight work deadlines in the Professional and Night-Owl weeks, with more bedtimes in window and shorter uninterrupted work than EDF. It still finishes one fewer item on time in the disrupted week, though it repays all 180 minutes of its peak sleep debt and yields 91.7% modeled productivity versus EDF's 77.4%. The longest waking meal gap is worse than EDF's in the Professional and Night-Owl weeks. Meal cadence and wind-down remain soft preferences, not guarantees.
 
 ### Four-seed, 14-day closed-loop Pareto trade-offs
 
@@ -302,8 +306,8 @@ Counts and weighted tardiness are pooled; unfinished tasks accrue tardiness thro
 
 | Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OpenLoopDeadlineFirst | 33/306 | 1064631 | 277 | 25.23% | 840 / 840 | 36.86 | 38.52 | 0 | 120 |
-| ClosedLoopBalanced | 36/306 | 969730 | 281 | 38.63% | 195 / 105 | 28.97 | 34.70 | 0 | 120 |
-| ClosedLoopRecoveryFirst | 41/306 | 943048 | 278 | 39.92% | 165 / 90 | 28.67 | 36.93 | 0 | 120 |
+| OpenLoopDeadlineFirst | 105/306 | 526893 | 290 | 73.14% | 720 / 720 | 35.83 | 46.45 | 0 | 120 |
+| ClosedLoopBalanced | 122/306 | 417159 | 293 | 82.50% | 345 / 285 | 35.74 | 48.62 | 0 | 120 |
+| ClosedLoopRecoveryFirst | 118/306 | 409710 | 292 | 90.34% | 150 / 45 | 33.05 | 49.98 | 0 | 120 |
 
-Recovery First had the most on-time completions and about 11.4% less weighted tardiness than Deadline First. Balanced completed the most tasks overall, and Deadline First preserved the most discretionary time. No policy dominated on all reported measures. These are trade-offs among three tested policies on simulated execution, not a proof of global Pareto optimality or evidence of clinical benefit.
+Balanced met the most deadlines and completed the most work; Recovery First had the least weighted tardiness and debt, and the highest modeled productivity. Even the best policy met only 122 of 306 deadlines (39.9%). A capacity bound using the sampled effort and the 120-minute work / 15-minute recovery limits alone rules out at least 18 on-time completions; it does not account for the entire shortfall. These are trade-offs among three tested policies on simulated execution, not a proof of global Pareto optimality or evidence of clinical benefit.

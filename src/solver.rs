@@ -5,7 +5,8 @@ use crate::model::{
 };
 use crate::objective::{
     Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
-    daily_capacity, daily_cost, each_day, evaluate, fragmentation, risk_weight,
+    daily_capacity, daily_cost, each_day, evaluate, fragmentation, misses_work_deadline,
+    risk_weight,
 };
 use crate::physiology::forecast_timeline;
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
@@ -834,28 +835,26 @@ impl<'a> Engine<'a> {
             } else {
                 prev
             };
-            let mut before = Fatigue::default();
-            if let Some((prev, j)) = prev {
-                before.work(
-                    profile,
-                    span(prev.start, prev.end) as f64,
-                    cognitive_load(&self.problem.tasks[j]),
-                );
-                before.recover(profile, span(prev.end, piece.start) as f64);
-            }
-            let mut after = before;
-            if self.problem.holistic.is_some() && t.kind == ActivityKind::Recovery {
-                after.recover(profile, 2.0 * span(piece.start, piece.end) as f64);
-            } else {
+            if self.problem.holistic.is_none() && weight(weights.fatigue) > 0.0 {
+                let mut before = Fatigue::default();
+                if let Some((prev, j)) = prev {
+                    before.work(
+                        profile,
+                        span(prev.start, prev.end) as f64,
+                        cognitive_load(&self.problem.tasks[j]),
+                    );
+                    before.recover(profile, span(prev.end, piece.start) as f64);
+                }
+                let mut after = before;
                 fatigue_cost += after.work(profile, span(piece.start, piece.end) as f64, load);
-            }
-            if let Some((next, j)) = next.filter(|_| !next_is_own) {
-                before.recover(profile, span(piece.start, next.start) as f64);
-                after.recover(profile, span(piece.end, next.start) as f64);
-                let next_load = cognitive_load(&self.problem.tasks[j]);
-                let next_minutes = span(next.start, next.end) as f64;
-                fatigue_cost += after.work(profile, next_minutes, next_load)
-                    - before.work(profile, next_minutes, next_load);
+                if let Some((next, j)) = next.filter(|_| !next_is_own) {
+                    before.recover(profile, span(piece.start, next.start) as f64);
+                    after.recover(profile, span(piece.end, next.start) as f64);
+                    let next_load = cognitive_load(&self.problem.tasks[j]);
+                    let next_minutes = span(next.start, next.end) as f64;
+                    fatigue_cost += after.work(profile, next_minutes, next_load)
+                        - before.work(profile, next_minutes, next_load);
+                }
             }
         }
         let workload = daily
@@ -951,6 +950,9 @@ impl<'a> Engine<'a> {
     }
 
     fn energy(&self, i: usize, placement: &ScheduledTask) -> f64 {
+        if self.problem.holistic.is_some() {
+            return 0.0;
+        }
         let load = weight(self.problem.tasks[i].cognitive_load).min(1.0);
         placement
             .chunks
@@ -1387,8 +1389,11 @@ impl ExactSearch<'_, '_> {
                     return;
                 };
                 let domain: i128 = ranges.iter().map(|&(a, b)| span(a, b) + 1).sum();
-                bound.energy_alignment_loss +=
-                    duration as f64 * weight(task.cognitive_load).min(1.0) * (1.0 - self.max_focus);
+                if self.engine.problem.holistic.is_none() {
+                    bound.energy_alignment_loss += duration as f64
+                        * weight(task.cognitive_load).min(1.0)
+                        * (1.0 - self.max_focus);
+                }
                 if let Some(base) = self.engine.base_start[i] {
                     let drift = ranges
                         .iter()
@@ -1408,6 +1413,8 @@ impl ExactSearch<'_, '_> {
             };
             let tardiness = tardy(task, optimistic_end);
             bound.weighted_tardiness += tardiness;
+            bound.missed_work_deadline |=
+                misses_work_deadline(self.engine.problem, task, Some(optimistic_end));
             if let Some(deadline) = task.deadline {
                 // Expected positive tardiness is at least positive planned tardiness.
                 bound.risk_cvar +=
@@ -2194,6 +2201,11 @@ impl AlnsSearch<'_> {
             let index = iteration % history.len();
             let improving = new < old;
             let temperature = 0.12 * (1.0 - iteration as f64 / config.iterations as f64).max(0.05);
+            let temperature = if weights.prioritizes_work_deadlines() {
+                0.5 * temperature
+            } else {
+                temperature
+            };
             let escape = new > old && unit(&mut rng) < (-(new - old) / temperature).exp();
             let drops_feasibility =
                 current.objective.is_feasible() && !candidate.objective.is_feasible();

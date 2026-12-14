@@ -2,7 +2,7 @@ use crate::model::{
     ActivityKind, Calendar, DeadlineKind, DepKind, HumanExecutionProfile, Minute, Problem,
     ProtectionTier, Schedule, SplitPolicy, Task,
 };
-use crate::physiology::{Trajectory, forecast_timeline};
+use crate::physiology::forecast_timeline;
 use crate::propagate::propagate;
 use crate::uncertainty::{
     Plan, ProactiveConfig, deadline_risks, deadline_weight, recommended_buffer, span,
@@ -13,6 +13,8 @@ const DAY: Minute = 1440;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObjectiveWeights {
+    /// Prefer a complete on-time work plan over a feasible plan with nominal misses.
+    pub protect_work_deadlines: bool,
     pub weighted_tardiness: f64,
     pub risk_cvar: f64,
     pub context_switch: f64,
@@ -31,6 +33,7 @@ impl Default for ObjectiveWeights {
         // Keep deadline costs in weighted minutes. Scale other costs against
         // a nominal focus session, workday, or calendar day.
         Self {
+            protect_work_deadlines: false,
             weighted_tardiness: 1.0,
             risk_cvar: 1.0,
             context_switch: 75.0 / 480.0,
@@ -47,6 +50,10 @@ impl Default for ObjectiveWeights {
 }
 
 impl ObjectiveWeights {
+    pub(crate) fn prioritizes_work_deadlines(&self) -> bool {
+        self.protect_work_deadlines && valid_weight(self.weighted_tardiness) > 0.0
+    }
+
     /// Normalize by characteristic exposure, then emphasize deadline pressure,
     /// uncertainty, and study work in proportion to their prevalence.
     pub fn calibrate(problem: &Problem) -> Self {
@@ -54,6 +61,7 @@ impl ObjectiveWeights {
         let capacity = availability(problem, problem.horizon_start, problem.horizon_end).max(1.0);
         let ideal = problem.execution_profile.ideal();
         let (mut work, mut cognitive, mut priority_work) = (0.0, 0.0, 0.0);
+        let mut deadline_work = 0.0;
         let (mut due_work, mut pressures, mut variance, mut risk_scale) = (0.0, 0.0, 0.0, 0.0);
         let (mut deadline_mass, mut study, mut study_scale) = (0.0, 0.0, 0.0);
         let mut contexts = HashSet::new();
@@ -87,7 +95,12 @@ impl ObjectiveWeights {
                         / spacing.len() as f64
                 };
             }
-            if let Some(due) = task.deadline {
+            let competes_for_work_deadlines =
+                problem.holistic.is_none() || crate::workload::consumes_work(task);
+            if competes_for_work_deadlines {
+                deadline_work += d;
+            }
+            if let Some(due) = task.deadline.filter(|_| competes_for_work_deadlines) {
                 due_work += d;
                 let (es, slack) = bounds.as_ref().map_or(
                     (task.release.max(problem.horizon_start), f64::INFINITY),
@@ -100,39 +113,53 @@ impl ObjectiveWeights {
             }
         }
         let work = work.max(1.0);
+        let due_share = due_work / deadline_work.max(1.0);
         let cognitive_scale = cognitive.max(ideal);
+        let days = (span(problem.horizon_start, problem.horizon_end) as f64 / DAY as f64).max(1.0);
         Self {
+            protect_work_deadlines: problem.holistic.is_some(),
             weighted_tardiness: if due_work > 0.0 {
-                (1.0 + pressures / due_work) * (due_work / work) / deadline_mass.max(1.0)
+                (1.0 + pressures / due_work) * due_share / deadline_mass.max(1.0)
             } else {
                 0.0
             },
             risk_cvar: if variance > 0.0 && deadline_mass > 0.0 {
                 // One aggregate standard-deviation loss is a meaningful
                 // trade-off, even when relative uncertainty is modest.
-                (due_work / work) / risk_scale.max(variance.sqrt()).max(1.0)
+                due_share / risk_scale.max(variance.sqrt()).max(1.0)
             } else {
                 0.0
             },
             context_switch: (1.0 - (contexts.len().max(1) as f64).recip()) * ideal
                 / cognitive_scale,
-            energy_loss: 1.0 / cognitive_scale,
+            energy_loss: if problem.holistic.is_none() {
+                1.0 / cognitive_scale
+            } else {
+                0.0
+            },
             study_spacing: (study / work) / study_scale.max(1.0),
             stability: 1.0 / priority_work.max(ideal),
-            makespan: (work / capacity).min(1.0)
-                / span(problem.horizon_start, problem.horizon_end).max(1) as f64,
-            fatigue: 1.0 / cognitive_scale,
+            // A personal calendar does not finish when its last activity ends.
+            makespan: if problem.holistic.is_none() {
+                (work / capacity).min(1.0)
+                    / span(problem.horizon_start, problem.horizon_end).max(1) as f64
+            } else {
+                0.0
+            },
+            fatigue: if problem.holistic.is_none() {
+                1.0 / cognitive_scale
+            } else {
+                0.0
+            },
             fragmentation: 1.0 / work.max(ideal),
             workload_balance: 2.0 / cognitive_scale,
             physiological: problem.holistic.map_or(0.0, |p| {
-                let days =
-                    (span(problem.horizon_start, problem.horizon_end) as f64 / DAY as f64).max(1.0);
                 1.0 / (days * p.target_sleep_min.max(p.min_sleep_min).max(1) as f64)
             }),
         }
     }
 
-    fn criteria(self) -> [f64; 11] {
+    fn criteria(self) -> [f64; 12] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -145,6 +172,7 @@ impl ObjectiveWeights {
             self.fragmentation,
             self.workload_balance,
             self.physiological,
+            0.0,
         ]
     }
 }
@@ -152,6 +180,8 @@ impl ObjectiveWeights {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ObjectiveVector {
     pub hard_violations: f64,
+    /// A holistic work deadline in this horizon is missed or deferred.
+    pub missed_work_deadline: bool,
     pub weighted_tardiness: f64,
     /// Deadline-weighted expected positive tardiness from the analytical model.
     pub risk_cvar: f64,
@@ -195,7 +225,12 @@ impl ObjectiveVector {
                 }
             })
             .sum();
-        compress(soft).min(f64::from_bits(1.0_f64.to_bits() - 1))
+        let score = compress(soft).min(f64::from_bits(1.0_f64.to_bits() - 1));
+        if weights.prioritizes_work_deadlines() {
+            return (0.5 * score + if self.missed_work_deadline { 0.5 } else { 0.0 })
+                .min(f64::from_bits(1.0_f64.to_bits() - 1));
+        }
+        score
     }
 
     /// Hard violation magnitude takes
@@ -217,7 +252,7 @@ impl ObjectiveVector {
         strictly_better
     }
 
-    fn criteria(self) -> [f64; 11] {
+    fn criteria(self) -> [f64; 12] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -230,6 +265,7 @@ impl ObjectiveVector {
             self.fragmentation_cost,
             self.workload_balance_cost,
             self.physiological_cost + self.productivity_loss,
+            f64::from(self.missed_work_deadline),
         ]
     }
 }
@@ -294,6 +330,7 @@ pub fn evaluate(
         let needed = i128::from(task.remaining_duration());
         let actual: i128 = chunks.iter().map(|c| span(c.start, c.end)).sum();
         if chunks.is_empty() && problem.deferrable(task) {
+            result.missed_work_deadline |= misses_work_deadline(problem, task, None);
             if task.kind != ActivityKind::Discretionary {
                 let due = task.deadline.filter(|d| d.kind == DeadlineKind::Soft);
                 let late = due.map_or(0, |d| span(d.time, problem.horizon_end).max(0));
@@ -334,6 +371,7 @@ pub fn evaluate(
         result.fragmentation_cost += fragmentation(problem.execution_profile, task, chunks);
         let start = first.start;
         let end = chunks.iter().map(|c| c.end).max().expect("nonempty task");
+        result.missed_work_deadline |= misses_work_deadline(problem, task, Some(end));
         times[i] = Some((start, end));
         last_end = last_end.max(end);
         result.hard_violations +=
@@ -365,9 +403,11 @@ pub fn evaluate(
             }
             result.hard_violations +=
                 unavailable_minutes(&problem.calendar, chunk.start, chunk.end) as f64;
-            let focus = problem.calendar.average_focus(chunk.start, chunk.end);
-            result.energy_alignment_loss +=
-                length as f64 * valid_weight(task.cognitive_load).min(1.0) * (1.0 - focus);
+            if problem.holistic.is_none() {
+                let focus = problem.calendar.average_focus(chunk.start, chunk.end);
+                result.energy_alignment_loss +=
+                    length as f64 * cognitive_load(task) * (1.0 - focus);
+            }
             timeline.push((chunk.start, chunk.end, i));
         }
     }
@@ -425,7 +465,7 @@ pub fn evaluate(
         result.weighted_tardiness += p.expected_lateness;
         result.hard_violations += p.sleep_shortfall;
     }
-    human_execution(problem, &timeline, physiology.as_ref(), &mut result);
+    human_execution(problem, &timeline, &mut result);
 
     result.study_spacing_loss = study_spacing(problem, &times);
     result.risk_cvar = deadline_risks(problem, &plan, &ProactiveConfig::default())
@@ -440,6 +480,15 @@ pub fn evaluate(
 
 pub(crate) fn cognitive_load(task: &Task) -> f64 {
     valid_weight(task.cognitive_load).min(1.0)
+}
+
+pub(crate) fn misses_work_deadline(problem: &Problem, task: &Task, end: Option<Minute>) -> bool {
+    problem.holistic.is_some()
+        && crate::workload::consumes_work(task)
+        && task.deadline.is_some_and(|due| {
+            due.kind == DeadlineKind::Soft
+                && end.map_or(due.time <= problem.horizon_end, |end| end > due.time)
+        })
 }
 
 pub(crate) fn risk_weight(task: &Task) -> f64 {
@@ -614,10 +663,10 @@ pub(crate) fn daily_cost(load: f64, capacity: f64, profile: HumanExecutionProfil
 fn human_execution(
     problem: &Problem,
     timeline: &[(Minute, Minute, usize)],
-    physiology: Option<&Trajectory>,
     result: &mut ObjectiveVector,
 ) {
     let profile = problem.execution_profile;
+    let legacy_fatigue = problem.holistic.is_none();
     let mut fatigue = Fatigue::default();
     let mut previous: Option<(Minute, usize)> = None;
     let mut daily = BTreeMap::<Minute, f64>::new();
@@ -627,23 +676,19 @@ fn human_execution(
             let gap = span(last_end, start) as f64;
             result.context_switch_cost +=
                 attention_switch(profile, &problem.tasks[last_task], task, gap);
-            fatigue.recover(profile, gap);
+            if legacy_fatigue {
+                fatigue.recover(profile, gap);
+            }
         }
         let duration = span(start, end) as f64;
-        let restorative = physiology.is_some() && task.kind == ActivityKind::Recovery;
+        let restorative = !legacy_fatigue && task.kind == ActivityKind::Recovery;
         let load = if restorative {
             0.0
         } else {
             cognitive_load(task)
         };
-        if restorative {
-            fatigue.recover(profile, 2.0 * duration);
-        } else {
-            let debt = physiology.map_or(0.0, |p| {
-                let i = p.debt.partition_point(|&(wake, _)| wake <= start);
-                i.checked_sub(1).map_or(0.0, |i| p.debt[i].1)
-            });
-            result.fatigue_cost += fatigue.work(profile, duration, load) * (1.0 + debt);
+        if legacy_fatigue {
+            result.fatigue_cost += fatigue.work(profile, duration, load);
         }
         if load > 0.0 {
             each_day(
@@ -934,7 +979,15 @@ mod tests {
         p.tasks.push(recovery);
         let with_recovery = evaluate(&p, &schedule(&[work[0], (1, 110, 130), work[1]]), None);
         assert!(with_recovery.is_feasible());
-        assert!(with_recovery.fatigue_cost < idle.fatigue_cost);
+        assert!(with_recovery.productivity_loss < idle.productivity_loss);
+        assert_eq!((with_recovery.fatigue_cost, idle.fatigue_cost), (0.0, 0.0));
+        assert_eq!(
+            (
+                with_recovery.energy_alignment_loss,
+                idle.energy_alignment_loss
+            ),
+            (0.0, 0.0)
+        );
         p.tasks[2].kind = ActivityKind::Routine;
         p.tasks[2].cognitive_load = 0.5;
         assert!(!evaluate(&p, &schedule(&[work[0], (1, 110, 130), work[1]]), None).is_feasible());
@@ -968,7 +1021,7 @@ mod tests {
         p.tasks[0].duration = DurationDist::Deterministic(420);
         let short = evaluate(&p, &schedule(&[(0, 60, 480), (1, 660, 780)]), None);
         assert!(short.is_feasible() && rested.is_feasible());
-        assert!(short.fatigue_cost > rested.fatigue_cost);
+        assert!(short.productivity_loss > rested.productivity_loss);
         assert!(short.physiological_cost > rested.physiological_cost);
     }
 
@@ -1261,6 +1314,40 @@ mod tests {
             t.cognitive_load = 0.2;
         }
         assert_eq!(evaluate(&p, &adjacent, None).context_switch_cost, 0.4);
+    }
+
+    #[test]
+    fn calibrated_holistic_deadline_tier_precedes_soft_costs_but_not_feasibility() {
+        let mut work = task(0, 20);
+        work.deadline = Some(Deadline {
+            time: 30,
+            kind: DeadlineKind::Soft,
+            tardiness_weight: 1.0,
+        });
+        let mut p = problem(vec![work]);
+        p.holistic = Some(crate::model::HolisticProfile::default());
+        let weights = ObjectiveWeights::calibrate(&p);
+        let mut on_time = evaluate(&p, &schedule(&[(0, 10, 30)]), None);
+        let late = evaluate(&p, &schedule(&[(0, 11, 31)]), None);
+        let deferred = evaluate(&p, &Schedule::default(), None);
+        assert!(late.is_feasible() && late.missed_work_deadline);
+        assert!(deferred.is_feasible() && deferred.missed_work_deadline);
+        assert!(on_time.is_feasible() && !on_time.missed_work_deadline);
+        on_time.physiological_cost = f64::MAX;
+        assert!(on_time.scalarize(&weights) < late.scalarize(&weights));
+        on_time.hard_violations = 1.0;
+        assert!(late.scalarize(&weights) < on_time.scalarize(&weights));
+
+        p.tasks[0].deadline.as_mut().unwrap().time = p.horizon_end + 1;
+        assert!(!evaluate(&p, &Schedule::default(), None).missed_work_deadline);
+
+        p.tasks[0].deadline.as_mut().unwrap().kind = DeadlineKind::Hard;
+        p.tasks[0].duration = DurationDist::Pert {
+            optimistic: 15,
+            likely: 20,
+            pessimistic: 35,
+        };
+        assert!(ObjectiveWeights::calibrate(&p).risk_cvar > 0.0);
     }
 
     #[test]

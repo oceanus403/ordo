@@ -312,25 +312,27 @@ fn solve_model(
                 _ => {
                     let mut selection = Expression::from(0.0);
                     for (lo, hi, k) in slots {
-                        let w = windows[k];
                         let select = vars.add(variable().binary());
                         selection += select;
                         loads[k] += duration as f64 * select;
                         rows.push(constraint!(start >= lo - (lo - lower) * (1 - select)));
                         rows.push(constraint!(start <= hi + (upper - hi) * (1 - select)));
-                        let focus = problem
-                            .calendar
-                            .availability()
-                            .iter()
-                            .find(|original| original.start <= w.start && w.end <= original.end)
-                            .map_or(0.5, |original| {
-                                problem.calendar.average_focus(original.start, original.end)
-                            });
-                        objective += weight(config.weights.energy_loss)
-                            * duration as f64
-                            * weight(task.cognitive_load).min(1.0)
-                            * (1.0 - focus)
-                            * select;
+                        if problem.holistic.is_none() && weight(config.weights.energy_loss) > 0.0 {
+                            let w = windows[k];
+                            let focus = problem
+                                .calendar
+                                .availability()
+                                .iter()
+                                .find(|original| original.start <= w.start && w.end <= original.end)
+                                .map_or(0.5, |original| {
+                                    problem.calendar.average_focus(original.start, original.end)
+                                });
+                            objective += weight(config.weights.energy_loss)
+                                * duration as f64
+                                * weight(task.cognitive_load).min(1.0)
+                                * (1.0 - focus)
+                                * select;
+                        }
                     }
                     rows.push(constraint!(selection == 1));
                 }

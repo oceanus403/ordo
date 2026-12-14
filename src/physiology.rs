@@ -30,7 +30,6 @@ pub struct PhysiologySummary {
 pub(crate) struct Trajectory {
     pub summary: PhysiologySummary,
     pub sleep_shortfall: f64,
-    pub debt: Vec<(Minute, f64)>,
     pub expected_lateness: f64,
     final_state: PhysiologicalState,
 }
@@ -43,7 +42,9 @@ pub struct PhysiologicalState {
     pub acute_fatigue: f64,
 }
 
-/// Effective task minutes earned per wall-clock minute.
+/// Effective baseline-effort minutes earned per wall-clock minute.
+/// Cognitive work is partly sensitive to modeled impairment; elapsed activity
+/// durations (e.g. meals and sleep) do not use this conversion.
 pub fn effective_progress_rate(productivity: f64, cognitive_load: f64) -> f64 {
     let bounded = |value: f64| {
         if value.is_finite() {
@@ -57,6 +58,16 @@ pub fn effective_progress_rate(productivity: f64, cognitive_load: f64) -> f64 {
 
 fn sleep_target(profile: HolisticProfile) -> f64 {
     profile.target_sleep_min.max(profile.min_sleep_min).max(1) as f64
+}
+
+// Sleep-restriction studies support cumulative, dose-dependent impairment, not
+// a universal conversion from lab vigilance scores to minutes of project work.
+fn sleep_factor(debt: f64, sensitivity: f64) -> f64 {
+    0.65 + 0.35 * (-(debt.max(0.0) * sensitivity / 275.0).powf(1.3)).exp()
+}
+
+fn bounded_loss(excess: f64, half_loss_min: f64, max_loss: f64) -> f64 {
+    1.0 - max_loss * (1.0 - (-excess.max(0.0) / half_loss_min).exp2())
 }
 
 impl PhysiologicalState {
@@ -95,17 +106,22 @@ impl PhysiologicalState {
                         .rem_euclid(DAY as f64)
                         .round() as Minute,
                 );
-                let sleep = 1.0
-                    / (1.0
-                        + sensitivity(profile.sleep_debt_sensitivity) * self.sleep_debt_min
-                            / sleep_target(profile));
-                let hunger = ((self.minutes_since_meal + 0.5 * duration)
-                    / profile.max_meal_gap_min.max(1) as f64
-                    - 1.0)
-                    .max(0.0);
-                let meal = 1.0 / (1.0 + sensitivity(profile.meal_sensitivity) * hunger);
-                let fatigue =
-                    1.0 / (1.0 + (self.acute_fatigue + 0.5 * accrual) / execution.ideal());
+                let sleep = sleep_factor(
+                    self.sleep_debt_min,
+                    sensitivity(profile.sleep_debt_sensitivity),
+                );
+                let meal = bounded_loss(
+                    (self.minutes_since_meal + 0.5 * duration
+                        - profile.max_meal_gap_min.max(1) as f64)
+                        * sensitivity(profile.meal_sensitivity),
+                    120.0,
+                    0.12,
+                );
+                let fatigue = bounded_loss(
+                    self.acute_fatigue + 0.5 * accrual - execution.ideal().max(60.0),
+                    45.0,
+                    0.15,
+                );
                 self.acute_fatigue += accrual;
                 self.minutes_since_meal += duration;
                 return (alertness * sleep * meal * fatigue).clamp(0.1, 1.0);
@@ -192,7 +208,6 @@ pub(crate) fn forecast_timeline(
     let mut last_pause = previous_end;
     let mut waking_before_horizon = initial.minutes_since_meal;
     let minimum = profile.min_sleep_min.max(0) as f64;
-    let target = sleep_target(profile);
     let meal_gap = profile.max_meal_gap_min.max(1) as f64;
     let meal_sensitivity = sensitivity(profile.meal_sensitivity);
     let rigidity = sensitivity(profile.circadian_rigidity);
@@ -237,15 +252,6 @@ pub(crate) fn forecast_timeline(
         })
         .collect();
     result.summary.final_sleep_debt_min = debt.sleep_debt_min;
-    result.debt.push((
-        problem.horizon_start,
-        debt_sensitivity * initial.sleep_debt_min / target,
-    ));
-    result.debt.extend(
-        wakes
-            .iter()
-            .map(|&(wake, debt)| (wake, debt_sensitivity * debt / target)),
-    );
     let mut wakes = wakes.into_iter().peekable();
     for &(s, e, i) in timeline {
         let start = s.max(previous_end).max(problem.horizon_start);
@@ -517,5 +523,55 @@ mod tests {
         assert!(effective_progress_rate(0.5, 0.1) > effective_progress_rate(0.5, 1.0));
         assert_eq!(effective_progress_rate(f64::NAN, 1.0), 0.55);
         assert_eq!(effective_progress_rate(2.0, 3.0), 1.0);
+    }
+
+    #[test]
+    fn rested_aligned_baseline_completes_an_hour_of_deep_work_in_an_hour() {
+        let problem = holistic_professional_week();
+        let profile = problem.holistic.unwrap();
+        let mut task = problem
+            .tasks
+            .iter()
+            .find(|t| t.kind == ActivityKind::Task)
+            .unwrap()
+            .clone();
+        task.cognitive_load = 1.0;
+        let midpoint = profile.chronotype_peak_min;
+        let mut state = PhysiologicalState::default();
+        let progress: f64 = (midpoint - 30..midpoint + 30)
+            .map(|minute| {
+                let productivity =
+                    state.perform(profile, problem.execution_profile, &task, minute, 1.0);
+                effective_progress_rate(productivity, task.cognitive_load)
+            })
+            .sum();
+        assert_eq!(progress, 60.0);
+        let mut state = PhysiologicalState::default();
+        assert_eq!(
+            state.perform(
+                profile,
+                problem.execution_profile,
+                &task,
+                midpoint - 30,
+                60.0
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn impairment_curves_are_relative_and_bounded() {
+        let sleep = |debt| sleep_factor(debt, 1.0);
+        assert_eq!(sleep(0.0), 1.0);
+        for (debt, expected) in [(60.0, 0.95), (180.0, 0.85), (420.0, 0.70)] {
+            assert!((sleep(debt) - expected).abs() < 0.015);
+        }
+        assert!((0.65..0.70).contains(&sleep(2400.0)));
+        assert!((0.77..=0.80).contains(&HolisticProfile::default().circadian_alertness(630 + 720)));
+        assert!((8 * 60..=18 * 60).all(|minute| {
+            (0.88..=1.0).contains(&HolisticProfile::default().circadian_alertness(minute))
+        }));
+        assert_eq!(bounded_loss(120.0, 120.0, 0.12), 0.94);
+        assert!(bounded_loss(45.0, 45.0, 0.15) >= 0.90);
     }
 }
