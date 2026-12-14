@@ -35,7 +35,7 @@ Each problem carries a [`HumanExecutionProfile`](src/model.rs). Defaults are a 7
 Ordo scores four human-execution costs:
 
 - **Fatigue and recovery:** Sustained cognitive work raises fatigue nonlinearly. Breaks reduce it exponentially, and light work can allow partial recovery.
-- **Fragmentation:** Brief sessions, restarting a split task, and long uninterrupted deep-work sessions add cost. The solver can propose balanced chunks with recovery time while respecting hard split bounds.
+- **Fragmentation:** An inherently short task done in one contiguous session is not fragmented. The model penalizes avoidably short pieces, extra chunks beyond what the task's maximum chunk size requires, and long uninterrupted deep-work sessions. The solver can propose balanced chunks with recovery time while respecting hard split bounds. The independent audit reports one-chunk tasks under 25 minutes separately from potentially pathological split episodes; an episode forced by an interruption is not necessarily avoidable.
 - **Workload balance:** The objective penalizes uneven cognitive work across available days and load above each day's capacity-adjusted target.
 - **Context switching:** Changing project or context costs more when both tasks are demanding and the gap is short. The modeled attention residue fades as the gap grows.
 
@@ -106,3 +106,40 @@ This command prints complete default schedules and per-day totals to stderr, and
 | Large-scale month | 18 / 35 / 60 / 60 | 50 | 156 / 54.1 | 60 | 0.094 / 0.094 | 12 | 209 / 0 / 0 |
 
 Breaks are idle gaps between work chunks on the same day. A quick switch is a same-day project or context change with a gap under 15 minutes. Daily workload CV is the standard deviation of daily work minutes divided by their mean; available days are days with positive calendar capacity. Deadline counts include only tasks with deadlines. None of these schedules had split chunks under 15 minutes or high-load streaks over 120 minutes without a qualifying break. The month includes ten 40-minute maintenance tasks with a 30-minute chunk cap; each uses two adjacent 20-minute chunks, counted as continuous work rather than a break.
+
+### Unseen workloads and 12-day execution replay
+
+```sh
+cargo run --release --bin ordo-bench -- --generalization
+```
+
+Six seeded 10-day workloads span 42–74% target utilization and mix project dependencies, routines, study sessions, fixed meetings, and varied energy patterns. Default Ordo beat earliest-deadline-first (EDF) on the same calibrated objective for all six:
+
+| Seed | Target utilization | Calibrated score (EDF → Ordo; lower is better) |
+|---:|---:|---:|
+| 101 | 42% | 0.676391 → 0.422609 |
+| 307 | 50% | 0.658665 → 0.493852 |
+| 509 | 58% | 0.677756 → 0.549131 |
+| 701 | 63% | 0.680276 → 0.524056 |
+| 907 | 69% | 0.729445 → 0.588306 |
+| 1103 | 74% | 0.719406 → 0.611831 |
+
+All six default plans were feasible with zero tardy tasks and zero pathological split episodes, but minimum deadline slack was zero on every fixture.
+
+The 12-day paired replay uses the same seed and utilization pairs. Both policies start from the same plan and share underlying durations and disruption times. The simulation includes biased duration estimates, overruns, interruptions with urgent work, missed sessions, and tighter deadlines. Adaptive replay uses the default calibrated solver without retuning.
+
+| Realized metric | Right shift only | Adaptive Ordo |
+|---|---:|---:|
+| Cumulative weighted tardiness | 2,840,356 | 1,816,791 |
+| On-time completion rate (mean across seeds) | 29.1% | 33.1% |
+| Deadline slack on completed tasks (mean across seeds, min) | −1,113 | −723 |
+| Completed / unfinished tasks | 394 / 97 | 416 / 75 |
+| Inherently short tasks | 77 | 73 |
+| Pathological split episodes | 322 | 345 |
+| Daily workload CV (mean across seeds) | 0.352 | 0.276 |
+| Days above 80% of available capacity | 14 | 18 |
+| Longest continuous work (max across seeds, min) | 285 | 285 |
+| Cumulative stability cost | 129,753 | 118,856 |
+| Execution history preserved | 6/6 | 6/6 |
+
+In this release run, Adaptive Ordo reduced realized weighted tardiness on all six seed pairs, by 36.0% overall. It completed 22 more tasks, but also recorded 23 more split episodes and four more high-utilization days. Neither policy prevented long continuous stretches or eliminated missed deadlines. Weighted tardiness includes time accrued by unfinished tasks through the cutoff, and slack is measured only for completed tasks with deadlines. The seeds fix the workload and disruptions, but replay totals can vary across runs; the default solver uses time-limited HiGHS refinements. These synthetic replays show a trade-off, not a guarantee on live workloads.

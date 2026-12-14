@@ -1,0 +1,591 @@
+//! Seeded workload generation and paired, realized execution replay.
+
+use super::{DAY, blank, deadline, dependency, meeting, task};
+use crate::model::{
+    Calendar, ContextTag, DeadlineKind, DepKind, DurationDist, EnergySlot, Minute, Problem,
+    ProjectId, RecurrenceRule, RecurringActivity, Schedule, ScheduledChunk, ScheduledTask,
+    SplitPolicy, StudyPlan, StudyPlanId, TaskId, TimeWindow,
+};
+use crate::solver::{SolverConfig, right_shift, solve_with_warm_start};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+const START: Minute = 540;
+const LUNCH: Minute = 750;
+const AFTERNOON: Minute = 795;
+const END: Minute = 1080;
+const CAPACITY: Minute = LUNCH - START + END - AFTERNOON;
+
+fn day_calendar(days: usize, rng: &mut StdRng) -> Calendar {
+    let mut windows = Vec::new();
+    let mut energy = Vec::new();
+    for day in 0..days {
+        let base = day as Minute * DAY;
+        let morning_focus = rng.random_range(0.45..=0.98);
+        for (start, end, focus) in [
+            (START, LUNCH, morning_focus),
+            (AFTERNOON, END, rng.random_range(0.35..=0.95)),
+        ] {
+            windows.push(TimeWindow {
+                start: base + start,
+                end: base + end,
+            });
+            energy.push(EnergySlot {
+                start: base + start,
+                end: base + end,
+                focus,
+            });
+        }
+    }
+    Calendar::new(windows, energy)
+}
+
+/// Generate an independent fixture; utilization is the target fraction of available
+/// minutes, not a deadline feasibility guarantee.
+pub fn generate_unseen_workload(seed: u64, days: usize, target_utilization: f64) -> Problem {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut problem = blank(days as Minute * DAY, day_calendar(days, &mut rng));
+    let utilization = if target_utilization.is_finite() {
+        target_utilization.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if days == 0 || utilization == 0.0 {
+        return problem;
+    }
+    let routine = rng.random_range(10..=20);
+    let mut habit = task(0, "Daily inbox and handoff", routine);
+    habit.cognitive_load = 0.2;
+    habit.context = ContextTag(8);
+    let mut next = 0;
+    problem.tasks = RecurringActivity {
+        template: habit,
+        rule: RecurrenceRule::Daily,
+        window: TimeWindow {
+            start: START,
+            end: END,
+        },
+    }
+    .materialize(0, problem.horizon_end, &mut next);
+    for t in &mut problem.tasks {
+        t.deadline = deadline(t.release - START + END, DeadlineKind::Soft, 1.0);
+    }
+    let study = StudyPlan {
+        id: StudyPlanId(0),
+        name: "Certification practice".into(),
+        target_deadline: (days as Minute - 1) * DAY + END,
+        session_count: days.div_ceil(3),
+        session_duration: rng.random_range(30..=55),
+        ideal_spacing_minutes: vec![2 * DAY, 3 * DAY],
+        min_spacing: 0,
+        max_spacing: days as Minute * DAY,
+    };
+    let (study_tasks, study_links) = study.materialize(START, &mut next);
+    for (i, mut t) in study_tasks.into_iter().enumerate() {
+        t.release = (i * 3) as Minute * DAY + START;
+        t.deadline = deadline(
+            (t.release - START + 2 * DAY + END).min(study.target_deadline),
+            DeadlineKind::Soft,
+            2.0,
+        );
+        t.context = ContextTag(9);
+        problem.tasks.push(t);
+    }
+    problem
+        .dependencies
+        .extend(study_links.into_iter().map(|mut link| {
+            link.max_lag = None;
+            link
+        }));
+    let study_minutes = study.session_duration;
+    problem.study_plans.push(study);
+    let mut previous = [None; 4];
+    for day in 0..days {
+        let base = day as Minute * DAY;
+        let mut work = routine + if day % 3 == 0 { study_minutes } else { 0 };
+        if rng.random_bool(0.4) {
+            let length = rng.random_range(25..=40);
+            meeting(&mut problem, "Fixed sync", base + 900, length, 10);
+            problem.tasks.last_mut().unwrap().release = base + START;
+            work += length;
+        }
+        let budget = (CAPACITY as f64 * utilization * rng.random_range(0.88..=1.12)) as Minute;
+        while budget - work >= 10 {
+            let available = budget - work;
+            let kind = rng.random_range(0..3);
+            let (label, minutes, load) = match (kind, available) {
+                (2, 90..) => (
+                    "Deep project work",
+                    rng.random_range(90..=available.min(180)),
+                    rng.random_range(0.8..=1.0),
+                ),
+                (1.., 30..) => (
+                    "Project delivery",
+                    rng.random_range(30..=available.min(75)),
+                    rng.random_range(0.4..=0.75),
+                ),
+                _ => (
+                    "Admin follow-up",
+                    rng.random_range(10..=available.min(20)),
+                    rng.random_range(0.1..=0.35),
+                ),
+            };
+            let project = rng.random_range(0..previous.len());
+            let mut t = task(
+                problem.tasks.len(),
+                format!("{label} · day {}", day + 1),
+                minutes,
+            );
+            t.release = base + START;
+            t.project = Some(ProjectId(project));
+            t.context = ContextTag(project + 1);
+            t.cognitive_load = load;
+            t.priority = rng.random_range(1.0..=3.0);
+            let lag_days = if kind == 2 {
+                rng.random_range(0..=2)
+            } else {
+                rng.random_range(0..=1)
+            };
+            let due_day = (day + lag_days).min(days - 1);
+            t.deadline = deadline(
+                due_day as Minute * DAY + END,
+                DeadlineKind::Soft,
+                rng.random_range(1.0..=4.0),
+            );
+            if minutes >= 90 {
+                t.split = SplitPolicy::Preemptible {
+                    min_chunk: 25,
+                    max_chunk: 90,
+                    split_penalty: 1.0,
+                };
+            }
+            if minutes >= 30 {
+                if let Some(id) = previous[project] {
+                    problem
+                        .dependencies
+                        .push(dependency(id, t.id, DepKind::FinishToStart, 0));
+                }
+                previous[project] = Some(t.id);
+            }
+            problem.tasks.push(t);
+            work += minutes;
+        }
+    }
+    problem
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionSimConfig {
+    pub days: usize,
+    pub seeds: Vec<u64>,
+    /// Fraction by which the estimate understates actual duration.
+    pub estimation_bias: f64,
+    pub overrun_prob: f64,
+    pub interruption_prob: f64,
+    pub missed_session_prob: f64,
+    pub deadline_shift_prob: f64,
+}
+
+impl Default for ExecutionSimConfig {
+    fn default() -> Self {
+        Self {
+            days: 12,
+            seeds: vec![101, 307, 509, 701, 907, 1103],
+            estimation_bias: 0.15,
+            overrun_prob: 0.12,
+            interruption_prob: 0.35,
+            missed_session_prob: 0.30,
+            deadline_shift_prob: 0.35,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExecutionOutcome {
+    pub cumulative_weighted_tardiness: f64,
+    pub on_time_completion_rate: f64,
+    pub average_deadline_slack: Option<f64>,
+    pub completed_tasks: usize,
+    pub unfinished_tasks: usize,
+    pub inherently_short_tasks: usize,
+    pub pathological_short_splits: usize,
+    pub daily_workload_cv: f64,
+    pub days_over_80_percent_capacity: usize,
+    pub longest_continuous_work: Minute,
+    pub cumulative_stability_cost: f64,
+    pub history_preserved: bool,
+    pub interrupted_days: usize,
+    pub missed_sessions: usize,
+    pub tightened_deadlines: usize,
+    pub observed_overruns: usize,
+    pub infeasible_replans: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimComparison {
+    pub right_shift: ExecutionOutcome,
+    pub adaptive: ExecutionOutcome,
+}
+
+#[derive(Clone, Copy)]
+struct DayEvents {
+    interruption: Option<TimeWindow>,
+    miss_after: Option<Minute>,
+    tighten: Option<TaskId>,
+}
+
+fn trial(probability: f64, rng: &mut StdRng) -> bool {
+    rng.random::<f64>() < probability
+}
+
+/// Both policies see the same latent durations and exogenous day events.
+/// A missed-session shock skips the first movable session at or after its
+/// timestamp, so which task is affected can depend on the policy's schedule.
+pub fn simulate_long_running(
+    seed: u64,
+    target_utilization: f64,
+    config: &ExecutionSimConfig,
+) -> SimComparison {
+    let mut problem = generate_unseen_workload(seed, config.days, target_utilization);
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x517c_c1b7_2722_0a95);
+    let mut actual = problem
+        .tasks
+        .iter()
+        .map(|t| {
+            let estimate = t.remaining_duration();
+            if t.fixed_start.is_some() {
+                return estimate;
+            }
+            let bias = if config.estimation_bias.is_finite() {
+                config.estimation_bias.clamp(-1.0, 0.95)
+            } else {
+                0.0
+            };
+            let variation = if trial(config.overrun_prob, &mut rng) {
+                rng.random_range(1.5..=2.0)
+            } else {
+                rng.random_range(0.8..=1.2)
+            };
+            (estimate as f64 * variation / (1.0 - bias))
+                .round()
+                .max(1.0) as Minute
+        })
+        .collect::<Vec<_>>();
+    let mut events = Vec::with_capacity(config.days);
+    for day in 0..config.days {
+        let base = day as Minute * DAY;
+        let interruption = trial(config.interruption_prob, &mut rng).then(|| {
+            let start = base + rng.random_range(660..=690);
+            let end = start + rng.random_range(30..=60);
+            let mut urgent = task(
+                problem.tasks.len(),
+                "Urgent response",
+                rng.random_range(25..=45),
+            );
+            urgent.release = end;
+            urgent.cognitive_load = 0.65;
+            urgent.priority = 3.0;
+            urgent.deadline = deadline(end + 150, DeadlineKind::Soft, 6.0);
+            actual.push(urgent.remaining_duration());
+            problem.tasks.push(urgent);
+            TimeWindow { start, end }
+        });
+        let miss_after = trial(config.missed_session_prob, &mut rng)
+            .then(|| base + rng.random_range(START..=AFTERNOON));
+        let tighten = if trial(config.deadline_shift_prob, &mut rng) {
+            let candidates = problem
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.release <= base + START
+                        && t.deadline.is_some_and(|d| d.time >= base + DAY + END)
+                })
+                .map(|t| t.id)
+                .collect::<Vec<_>>();
+            (!candidates.is_empty()).then(|| candidates[rng.random_range(0..candidates.len())])
+        } else {
+            None
+        };
+        events.push(DayEvents {
+            interruption,
+            miss_after,
+            tighten,
+        });
+    }
+    // Permit replanning overdue work beyond the observation period, but never
+    // count those hypothetical placements as executed.
+    let mut planning = problem.clone();
+    planning.horizon_end += 3 * DAY;
+    planning.calendar = day_calendar(config.days + 3, &mut StdRng::seed_from_u64(seed));
+    SimComparison {
+        right_shift: Replay::new(planning.clone(), &actual).run(&problem, &events, false),
+        adaptive: Replay::new(planning, &actual).run(&problem, &events, true),
+    }
+}
+
+struct Replay<'a> {
+    problem: Problem,
+    actual: &'a [Minute],
+    progress: Vec<Minute>,
+    completions: Vec<Option<Minute>>,
+    history: Schedule,
+    plan: Schedule,
+    outcome: ExecutionOutcome,
+}
+
+impl<'a> Replay<'a> {
+    fn new(problem: Problem, actual: &'a [Minute]) -> Self {
+        Self {
+            history: Schedule {
+                tasks: problem
+                    .tasks
+                    .iter()
+                    .map(|t| ScheduledTask {
+                        task_id: t.id,
+                        chunks: Vec::new(),
+                    })
+                    .collect(),
+            },
+            problem,
+            actual,
+            progress: vec![0; actual.len()],
+            completions: vec![None; actual.len()],
+            plan: Schedule::default(),
+            outcome: ExecutionOutcome {
+                history_preserved: true,
+                ..ExecutionOutcome::default()
+            },
+        }
+    }
+
+    fn replan(&mut self, now: Minute, adaptive: bool) {
+        let mut remaining = self.problem.clone();
+        remaining.horizon_start = now;
+        remaining
+            .calendar
+            .block_window(TimeWindow { start: 0, end: now });
+        remaining
+            .tasks
+            .retain(|t| t.release <= now && self.completions[t.id.0].is_none());
+        let mut active = vec![false; self.actual.len()];
+        for t in &mut remaining.tasks {
+            let i = t.id.0;
+            active[i] = true;
+            t.release = t.release.max(now);
+            if t.fixed_start.is_some_and(|start| start < now) {
+                t.fixed_start = None;
+            }
+            let planned = t.remaining_duration();
+            let left = if self.progress[i] >= planned {
+                self.actual[i] - self.progress[i]
+            } else {
+                planned - self.progress[i]
+            };
+            t.duration = DurationDist::Deterministic(left);
+            if let SplitPolicy::Preemptible {
+                min_chunk,
+                max_chunk,
+                ..
+            } = t.split
+                && left <= max_chunk
+                && left < min_chunk
+            {
+                // Observed work can leave a genuine short remainder.
+                t.split = SplitPolicy::NonPreemptible;
+            }
+        }
+        remaining
+            .dependencies
+            .retain(|d| active[d.from.0] && active[d.to.0]);
+        if remaining.tasks.is_empty() {
+            self.plan.tasks.clear();
+            return;
+        }
+        let baseline = Schedule {
+            tasks: self
+                .plan
+                .tasks
+                .iter()
+                .filter(|p| active[p.task_id.0])
+                .filter_map(|p| {
+                    let chunks: Vec<_> = p
+                        .chunks
+                        .iter()
+                        .copied()
+                        .filter(|c| c.start >= now)
+                        .collect();
+                    (!chunks.is_empty()).then_some(ScheduledTask {
+                        task_id: p.task_id,
+                        chunks,
+                    })
+                })
+                .collect(),
+        };
+        let mut config = SolverConfig::for_problem(&remaining);
+        let right = right_shift(&remaining, &baseline, &config.weights).ok();
+        let result = if adaptive {
+            config.baseline = Some(baseline.clone());
+            solve_with_warm_start(&remaining, &config, right.as_ref().map(|r| &r.0))
+                .ok()
+                .map(|r| (r.schedule, r.objective))
+                .or(right)
+        } else {
+            right
+        };
+        if let Some((schedule, score)) = result {
+            self.outcome.infeasible_replans += usize::from(!score.is_feasible());
+            self.outcome.cumulative_stability_cost += score.stability_cost;
+            self.outcome.history_preserved &= schedule
+                .tasks
+                .iter()
+                .flat_map(|p| &p.chunks)
+                .all(|c| c.start >= now);
+            self.plan = schedule;
+        } else {
+            self.outcome.infeasible_replans += 1;
+            self.plan.tasks.clear();
+        }
+    }
+
+    fn execute(&mut self, from: Minute, to: Minute, miss_after: &mut Option<Minute>) {
+        let mut chunks = self
+            .plan
+            .tasks
+            .iter()
+            .flat_map(|p| p.chunks.iter().map(move |c| (c.start, c.end, p.task_id)))
+            .collect::<Vec<_>>();
+        chunks.sort_unstable();
+        let mut previous_end = from;
+        let mut last_planned_end = vec![0; self.actual.len()];
+        for &(_, end, id) in &chunks {
+            last_planned_end[id.0] = last_planned_end[id.0].max(end);
+        }
+        for (index, &(start, planned_end, id)) in chunks.iter().enumerate() {
+            let i = id.0;
+            let mut end = planned_end.min(to);
+            if start < from
+                || end <= start
+                || self.completions[i].is_some()
+                || self.problem.dependencies.iter().any(|d| {
+                    d.to == id
+                        && self.completions[d.from.0].is_none_or(|done| done + d.min_lag > start)
+                })
+            {
+                continue;
+            }
+            let task = &self.problem.tasks[i];
+            if task.fixed_start.is_none() && miss_after.is_some_and(|cutoff| start >= cutoff) {
+                *miss_after = None;
+                self.outcome.missed_sessions += 1;
+                continue;
+            }
+            let estimate = task.remaining_duration();
+            let prior = self.progress[i];
+            if planned_end == last_planned_end[i]
+                && prior < estimate
+                && prior + (end - start) >= estimate
+                && self.actual[i] > estimate
+                && let Some(window) = self
+                    .problem
+                    .calendar
+                    .availability()
+                    .iter()
+                    .find(|w| w.start <= start && planned_end <= w.end)
+            {
+                let next_start = chunks.get(index + 1).map_or(to, |c| c.0);
+                let chunk_limit = match task.split {
+                    SplitPolicy::Preemptible { max_chunk, .. } => start + max_chunk,
+                    SplitPolicy::NonPreemptible => to,
+                };
+                end = to.min(next_start).min(window.end).min(chunk_limit).max(end);
+            }
+            let used = (end - start).min(self.actual[i] - prior);
+            let finish = start + used;
+            self.outcome.history_preserved &= start >= previous_end;
+            previous_end = finish;
+            let past = &mut self.history.tasks[i].chunks;
+            past.push(ScheduledChunk { start, end: finish });
+            self.progress[i] += used;
+            if self.actual[i] > estimate && prior < estimate && self.progress[i] >= estimate {
+                self.outcome.observed_overruns += 1;
+            }
+            if self.progress[i] == self.actual[i] {
+                self.completions[i] = Some(finish);
+            }
+        }
+    }
+
+    fn run(mut self, observed: &Problem, events: &[DayEvents], adaptive: bool) -> ExecutionOutcome {
+        for (day, event) in events.iter().enumerate() {
+            let base = day as Minute * DAY;
+            let mut missed = event.miss_after;
+            if let Some(id) = event.tighten
+                && self.completions[id.0].is_none()
+                && let Some(due) = &mut self.problem.tasks[id.0].deadline
+            {
+                due.time -= DAY;
+                self.outcome.tightened_deadlines += 1;
+            }
+            self.replan(base + START, adaptive || day == 0);
+            if let Some(block) = event.interruption {
+                self.execute(base + START, block.start, &mut missed);
+                self.problem.calendar.block_window(block);
+                self.outcome.interrupted_days += 1;
+                self.replan(block.end, adaptive);
+                self.execute(block.end, base + END, &mut missed);
+            } else {
+                self.execute(base + START, base + END, &mut missed);
+            }
+        }
+        let mut completed_deadlines = 0;
+        let mut on_time = 0;
+        let mut deadline_count = 0;
+        let mut slack = 0.0;
+        let censor = observed.horizon_end;
+        for task in &self.problem.tasks {
+            let completed = self.completions[task.id.0];
+            self.outcome.completed_tasks += usize::from(completed.is_some());
+            self.outcome.unfinished_tasks += usize::from(completed.is_none());
+            if let Some(due) = task.deadline {
+                deadline_count += 1;
+                if let Some(end) = completed {
+                    completed_deadlines += 1;
+                    on_time += usize::from(end <= due.time);
+                    slack += (due.time - end) as f64;
+                }
+                // Unfinished jobs contribute their accrued tardiness through the
+                // cutoff, rather than disappearing from the comparison.
+                self.outcome.cumulative_weighted_tardiness +=
+                    (completed.unwrap_or(censor) - due.time).max(0) as f64
+                        * (task.priority + due.tardiness_weight);
+            }
+        }
+        self.outcome.average_deadline_slack =
+            (completed_deadlines > 0).then(|| slack / completed_deadlines as f64);
+        if deadline_count > 0 {
+            self.outcome.on_time_completion_rate = on_time as f64 / deadline_count as f64;
+        }
+        let mut executed = self.problem;
+        executed.horizon_end = censor;
+        for t in &mut executed.tasks {
+            t.duration = DurationDist::Deterministic(self.actual[t.id.0]);
+        }
+        let audit = super::inspection::inspect(&executed, &self.history);
+        self.outcome.history_preserved &= audit.chunks.windows(2).all(|p| p[0].end <= p[1].start)
+            && audit
+                .chunks
+                .iter()
+                .all(|c| executed.calendar.is_available(c.start, c.end))
+            && self
+                .history
+                .tasks
+                .iter()
+                .all(|p| p.total_duration() == self.progress[p.task_id.0]);
+        let s = audit.structure;
+        self.outcome.inherently_short_tasks = s.inherently_short_tasks;
+        self.outcome.pathological_short_splits = s.pathological_short_splits;
+        self.outcome.daily_workload_cv = s.daily_cv;
+        self.outcome.days_over_80_percent_capacity = s.high_capacity_days;
+        self.outcome.longest_continuous_work = s.longest_work;
+        self.outcome
+    }
+}

@@ -26,6 +26,9 @@ pub struct Day {
 pub struct Structure {
     pub chunk_minutes: [Minute; 4],
     pub short_chunks: usize,
+    pub inherently_short_tasks: usize,
+    /// Avoidably short episodes or excess episodes relative to the chunk cap.
+    pub pathological_short_splits: usize,
     pub split_short_chunks: usize,
     pub split_micro_chunks: usize,
     pub long_deep_streaks: usize,
@@ -68,12 +71,36 @@ pub fn inspect<'a>(problem: &'a Problem, schedule: &Schedule) -> Inspection<'a> 
         }
         let mut parts: Vec<_> = entry.chunks.iter().filter(|c| c.end > c.start).collect();
         parts.sort_unstable_by_key(|c| (c.start, c.end));
+        let total = entry.total_duration();
+        s.inherently_short_tasks +=
+            usize::from(parts.len() == 1 && total == task.remaining_duration() && total < 25);
+        if parts.len() > 1 {
+            let mut episodes: Vec<crate::model::ScheduledChunk> = Vec::new();
+            for part in &parts {
+                if let Some(last) = episodes.last_mut().filter(|last| last.end == part.start) {
+                    last.end = part.end;
+                } else {
+                    episodes.push(**part);
+                }
+            }
+            let required = match task.split {
+                SplitPolicy::Preemptible { max_chunk, .. } if max_chunk > 0 => {
+                    (1 + (total - 1) / max_chunk) as usize
+                }
+                _ => 1,
+            };
+            let threshold = 25.min(total / required as Minute);
+            let short = episodes
+                .iter()
+                .filter(|c| c.end - c.start < threshold)
+                .count();
+            s.pathological_short_splits += short.max(episodes.len().saturating_sub(required));
+        }
         if let SplitPolicy::Preemptible { max_chunk, .. } = task.split
             && parts.len() > 1
         {
             s.split_tasks += 1;
             s.chunks_per_split += parts.len() as f64;
-            let total = entry.total_duration();
             let minimum = if max_chunk > 0 {
                 1 + (total - 1) / max_chunk
             } else {

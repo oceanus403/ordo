@@ -8,6 +8,9 @@ use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::inspection::inspect;
+use ordo::scenarios::simulation::{
+    ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
+};
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
     infeasible_cycle_and_overload, large_scale_month, multi_project_workweek, replay_disruptions,
@@ -410,9 +413,91 @@ fn run_profile_sweep(workloads: &[(&str, Problem)]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_generalization() -> Result<(), String> {
+    let replay_config = ExecutionSimConfig::default();
+    let utilizations = [42, 50, 58, 63, 69, 74];
+    let mut right = Vec::new();
+    let mut adaptive = Vec::new();
+    println!(
+        "### Unseen 10-day plans and {}-day execution replays\n",
+        replay_config.days
+    );
+    println!(
+        "| Seed | Target utilization | Calibrated score: EDF → Ordo | Ordo tardy tasks | Ordo minimum slack (min) | Ordo pathological split episodes | Realized weighted tardiness: right shift → adaptive |"
+    );
+    println!("|---:|---:|---|---:|---:|---:|---|");
+    for (&seed, percent) in replay_config.seeds.iter().zip(utilizations) {
+        let utilization = f64::from(percent) / 100.0;
+        let problem = generate_unseen_workload(seed, 10, utilization);
+        let config = SolverConfig::for_problem(&problem);
+        let edf = solve_edf(&problem).map_err(|e| format!("seed {seed}, EDF: {e:?}"))?;
+        let edf = evaluate(&problem, &edf, None);
+        let ordo = solve(&problem, &config).map_err(|e| format!("seed {seed}, Ordo: {e:?}"))?;
+        let s = inspect(&problem, &ordo.schedule).structure;
+        let slack = s.min_slack.map_or_else(|| "—".into(), |n| n.to_string());
+        let replay = simulate_long_running(seed, utilization, &replay_config);
+        println!(
+            "| {seed} | {percent}% | {:.6} → {:.6} | {} | {slack} | {} | {:.0} → {:.0} |",
+            edf.scalarize(&config.weights),
+            ordo.objective.scalarize(&config.weights),
+            s.tardy,
+            s.pathological_short_splits,
+            replay.right_shift.cumulative_weighted_tardiness,
+            replay.adaptive.cumulative_weighted_tardiness,
+        );
+        right.push(replay.right_shift);
+        adaptive.push(replay.adaptive);
+    }
+    println!("\n### Realized execution summary\n");
+    println!(
+        "| Policy | Weighted tardiness | Mean on-time rate | Mean deadline slack (min) | Completed / unfinished | Inherently short tasks | Pathological split episodes | Mean daily workload CV | Days above 80% capacity | Longest continuous work (min) | Stability cost | History preserved |"
+    );
+    println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|");
+    print_execution_summary("Right shift only", &right);
+    print_execution_summary("Adaptive Ordo", &adaptive);
+    println!(
+        "\nMeans are across seeds; longest work is the maximum across seeds. Weighted tardiness includes time accrued by unfinished tasks through the cutoff. Slack is measured only on completed tasks with deadlines."
+    );
+    Ok(())
+}
+
+fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome]) {
+    let total = |value: fn(&ExecutionOutcome) -> usize| outcomes.iter().map(value).sum::<usize>();
+    let sum = |value: fn(&ExecutionOutcome) -> f64| outcomes.iter().map(value).sum::<f64>();
+    let n = outcomes.len() as f64;
+    let slack = outcomes.iter().filter_map(|o| o.average_deadline_slack);
+    let slack_count = slack.clone().count();
+    let slack = if slack_count == 0 {
+        "—".into()
+    } else {
+        format!("{:.0}", slack.sum::<f64>() / slack_count as f64)
+    };
+    let longest = outcomes
+        .iter()
+        .map(|o| o.longest_continuous_work)
+        .max()
+        .unwrap_or_default();
+    let histories = outcomes.iter().filter(|o| o.history_preserved).count();
+    println!(
+        "| {policy} | {:.0} | {:.1}% | {slack} | {} / {} | {} | {} | {:.3} | {} | {longest} | {:.0} | {histories}/{} |",
+        sum(|o| o.cumulative_weighted_tardiness),
+        100.0 * sum(|o| o.on_time_completion_rate) / n,
+        total(|o| o.completed_tasks),
+        total(|o| o.unfinished_tasks),
+        total(|o| o.inherently_short_tasks),
+        total(|o| o.pathological_short_splits),
+        sum(|o| o.daily_workload_cv) / n,
+        total(|o| o.days_over_80_percent_capacity),
+        sum(|o| o.cumulative_stability_cost),
+        outcomes.len(),
+    );
+}
+
 fn main() -> ExitCode {
-    let complete = std::env::args().any(|arg| arg == "--inspect-schedules");
-    let result = if complete {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let result = if arguments.iter().any(|arg| arg == "--generalization") {
+        run_generalization()
+    } else if arguments.iter().any(|arg| arg == "--inspect-schedules") {
         run_structure(true)
     } else {
         run_head_to_head()

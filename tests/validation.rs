@@ -9,6 +9,9 @@ use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::inspection::inspect;
+use ordo::scenarios::simulation::{
+    ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
+};
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
     high_uncertainty_fat_tail, infeasible_cycle_and_overload, large_scale_month,
@@ -18,6 +21,138 @@ use ordo::scenarios::{
 use ordo::solver::{SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
 use std::time::{Duration, Instant};
+
+#[test]
+fn inherent_short_work_is_not_pathological_fragmentation() {
+    let mut problem = multi_project_workweek();
+    problem.tasks.truncate(2);
+    problem.dependencies.clear();
+    problem.horizon_end = 300;
+    problem.calendar = Calendar::new(vec![TimeWindow { start: 0, end: 300 }], vec![]);
+    for (t, duration) in problem.tasks.iter_mut().zip([15, 90]) {
+        t.release = 0;
+        t.deadline = None;
+        t.cognitive_load = 1.0;
+        t.duration = DurationDist::Deterministic(duration);
+    }
+    problem.tasks[1].split = SplitPolicy::Preemptible {
+        min_chunk: 15,
+        max_chunk: 90,
+        split_penalty: 0.0,
+    };
+    let mut schedule = Schedule {
+        tasks: vec![
+            ScheduledTask {
+                task_id: problem.tasks[0].id,
+                chunks: vec![ScheduledChunk { start: 0, end: 15 }],
+            },
+            ScheduledTask {
+                task_id: problem.tasks[1].id,
+                chunks: vec![ScheduledChunk {
+                    start: 30,
+                    end: 120,
+                }],
+            },
+        ],
+    };
+    let score = evaluate(&problem, &schedule, None);
+    assert!(score.is_feasible());
+    assert_eq!(score.fragmentation_cost, 0.0);
+    let structure = inspect(&problem, &schedule).structure;
+    assert_eq!(structure.inherently_short_tasks, 1);
+    assert_eq!(structure.pathological_short_splits, 0);
+    schedule.tasks[1].chunks = (0..6)
+        .map(|i| ScheduledChunk {
+            start: 30 + i * 25,
+            end: 45 + i * 25,
+        })
+        .collect();
+    let score = evaluate(&problem, &schedule, None);
+    assert!(score.is_feasible());
+    assert!(score.fragmentation_cost > 25.0);
+    let structure = inspect(&problem, &schedule).structure;
+    assert_eq!(structure.inherently_short_tasks, 1);
+    assert_eq!(structure.pathological_short_splits, 6);
+}
+
+#[test]
+fn default_search_generalizes_across_unseen_workloads() {
+    for (seed, utilization) in [
+        (101, 0.42),
+        (307, 0.50),
+        (509, 0.58),
+        (701, 0.63),
+        (907, 0.69),
+        (1103, 0.74),
+    ] {
+        let problem = generate_unseen_workload(seed, 10, utilization);
+        let config = SolverConfig::for_problem(&problem);
+        let actual = solve(&problem, &config).unwrap();
+        let edf = evaluate(&problem, &solve_edf(&problem).unwrap(), None);
+        assert!(actual.objective.is_feasible() && edf.is_feasible());
+        let metrics = inspect(&problem, &actual.schedule).structure;
+        assert!(metrics.inherently_short_tasks > 0);
+        assert_eq!(metrics.split_micro_chunks, 0);
+        assert!(
+            actual.objective.scalarize(&config.weights) < edf.scalarize(&config.weights),
+            "seed {seed}"
+        );
+        eprintln!(
+            "seed {seed} utilization {utilization}: EDF {:.6} → {:.6}, tardy {}, slack {:?}, pathological {}, daily CV {:.3}, continuous {}",
+            edf.scalarize(&config.weights),
+            actual.objective.scalarize(&config.weights),
+            metrics.tardy,
+            metrics.min_slack,
+            metrics.pathological_short_splits,
+            metrics.daily_cv,
+            metrics.longest_work
+        );
+    }
+}
+
+#[test]
+fn unseen_execution_replays_compare_realized_tardiness() {
+    let config = ExecutionSimConfig::default();
+    let mut totals = [0.0, 0.0];
+    for (&seed, utilization) in config
+        .seeds
+        .iter()
+        .zip([0.42, 0.50, 0.58, 0.63, 0.69, 0.74])
+    {
+        let result = simulate_long_running(seed, utilization, &config);
+        eprintln!("seed {seed} at {utilization}: {result:?}");
+        let a = result.adaptive;
+        let b = result.right_shift;
+        for outcome in [&a, &b] {
+            assert!(outcome.history_preserved);
+            assert!(outcome.observed_overruns > 0);
+            assert!(outcome.interrupted_days > 0);
+            assert!(outcome.missed_sessions > 0);
+            assert!(outcome.tightened_deadlines > 0);
+            assert!(outcome.completed_tasks > 0);
+        }
+        assert!(a.daily_workload_cv < 0.5);
+        totals[0] += a.cumulative_weighted_tardiness;
+        totals[1] += b.cumulative_weighted_tardiness;
+    }
+    assert!(totals[0] < totals[1], "{totals:?}");
+}
+
+#[test]
+fn empty_execution_has_no_fabricated_completion_or_slack() {
+    let config = ExecutionSimConfig {
+        days: 0,
+        ..ExecutionSimConfig::default()
+    };
+    let result = simulate_long_running(101, 0.50, &config);
+    assert_eq!(result.right_shift, result.adaptive);
+    let outcome = result.adaptive;
+    assert!(outcome.history_preserved);
+    assert_eq!(outcome.completed_tasks, 0);
+    assert_eq!(outcome.unfinished_tasks, 0);
+    assert_eq!(outcome.average_deadline_slack, None);
+    assert_eq!(outcome.cumulative_weighted_tardiness, 0.0);
+}
 
 #[test]
 fn inspection_counts_real_gaps_boundaries_and_daily_load() {

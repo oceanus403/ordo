@@ -396,12 +396,19 @@ pub(crate) fn fragmentation(
 ) -> f64 {
     let load = cognitive_load(task);
     let min = profile.effective_min(load);
-    let split_penalty = match task.split {
-        SplitPolicy::Preemptible { split_penalty, .. } => valid_weight(split_penalty),
-        SplitPolicy::NonPreemptible => 0.0,
+    let duration = task.remaining_duration().max(1);
+    let (required, split_penalty) = match task.split {
+        SplitPolicy::Preemptible {
+            max_chunk,
+            split_penalty,
+            ..
+        } if max_chunk > 0 => (1 + (duration - 1) / max_chunk, valid_weight(split_penalty)),
+        _ => (1, 0.0),
     };
+    let achievable_min = min.min((duration / required) as f64);
+    let count = chunks.iter().filter(|c| c.start < c.end).count();
     let session_cost = |d: f64| {
-        let shortfall = (min - d).max(0.0);
+        let shortfall = (achievable_min - d).max(0.0);
         let excess = (d - profile.unbroken_limit()).max(0.0);
         (0.5 + 0.5 * load) * shortfall * (shortfall / min)
             + load * excess * (excess / profile.ideal())
@@ -418,7 +425,9 @@ pub(crate) fn fragmentation(
         }
         session = Some((c.start, c.end));
     }
+    let excess = count.saturating_sub(required as usize) as f64;
     cost + session.map_or(0.0, |(s, e)| session_cost(span(s, e) as f64))
+        + excess * (load * min + split_penalty)
 }
 
 #[derive(Clone, Copy, Default)]

@@ -1,6 +1,7 @@
 //! Reproducible workloads for comparing scheduling policies without external datasets.
 
 pub mod inspection;
+pub mod simulation;
 
 use crate::model::{
     Calendar, ContextTag, Deadline, DeadlineKind, DepKind, Dependency, DurationDist, EnergySlot,
