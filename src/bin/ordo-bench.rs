@@ -416,16 +416,23 @@ fn run_profile_sweep(workloads: &[(&str, Problem)]) -> Result<(), String> {
 fn run_generalization() -> Result<(), String> {
     let replay_config = ExecutionSimConfig::default();
     let utilizations = [42, 50, 58, 63, 69, 74];
-    let mut right = Vec::new();
-    let mut adaptive = Vec::new();
+    let mut policies = [
+        ("RightShiftOnly", Vec::new()),
+        ("BufferedRightShift", Vec::new()),
+        ("PeriodicReopt", Vec::new()),
+        ("AdaptiveOrdo", Vec::new()),
+        ("ClairvoyantBound", Vec::new()),
+    ];
+    let (mut deadlines, mut unavoidable, mut adaptive_on_time, mut hindsight_on_time) =
+        (0, 0, 0, 0);
     println!(
         "### Unseen 10-day plans and {}-day execution replays\n",
         replay_config.days
     );
     println!(
-        "| Seed | Target utilization | Calibrated score: EDF → Ordo | Ordo tardy tasks | Ordo minimum slack (min) | Ordo pathological split episodes | Realized weighted tardiness: right shift → adaptive |"
+        "| Seed | Target utilization | Calibrated score: EDF → Ordo | Ordo tardy tasks | Ordo minimum slack (min) | Ordo pathological split episodes |"
     );
-    println!("|---:|---:|---|---:|---:|---:|---|");
+    println!("|---:|---:|---|---:|---:|---:|");
     for (&seed, percent) in replay_config.seeds.iter().zip(utilizations) {
         let utilization = f64::from(percent) / 100.0;
         let problem = generate_unseen_workload(seed, 10, utilization);
@@ -437,31 +444,68 @@ fn run_generalization() -> Result<(), String> {
         let slack = s.min_slack.map_or_else(|| "—".into(), |n| n.to_string());
         let replay = simulate_long_running(seed, utilization, &replay_config);
         println!(
-            "| {seed} | {percent}% | {:.6} → {:.6} | {} | {slack} | {} | {:.0} → {:.0} |",
+            "| {seed} | {percent}% | {:.6} → {:.6} | {} | {slack} | {} |",
             edf.scalarize(&config.weights),
             ordo.objective.scalarize(&config.weights),
             s.tardy,
             s.pathological_short_splits,
-            replay.right_shift.cumulative_weighted_tardiness,
-            replay.adaptive.cumulative_weighted_tardiness,
         );
-        right.push(replay.right_shift);
-        adaptive.push(replay.adaptive);
+        let bound = replay.clairvoyant;
+        let count = |outcome: &ExecutionOutcome| {
+            (outcome.on_time_completion_rate * bound.deadlined_tasks as f64).round() as usize
+        };
+        deadlines += bound.deadlined_tasks;
+        unavoidable += bound.unavoidable_misses;
+        adaptive_on_time += count(&replay.adaptive);
+        if let Some(hindsight) = bound.hindsight {
+            hindsight_on_time += count(&hindsight);
+            policies[4].1.push(hindsight);
+        }
+        for ((_, outcomes), outcome) in policies.iter_mut().zip([
+            replay.right_shift,
+            replay.buffered,
+            replay.periodic,
+            replay.adaptive,
+        ]) {
+            outcomes.push(outcome);
+        }
     }
     println!("\n### Realized execution summary\n");
     println!(
         "| Policy | Weighted tardiness | Mean on-time rate | Mean deadline slack (min) | Completed / unfinished | Inherently short tasks | Pathological split episodes | Mean daily workload CV | Days above 80% capacity | Longest continuous work (min) | Stability cost | History preserved |"
     );
     println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|");
-    print_execution_summary("Right shift only", &right);
-    print_execution_summary("Adaptive Ordo", &adaptive);
+    let seed_count = policies[0].1.len();
+    let hindsight_complete = policies[4].1.len() == seed_count && seed_count > 0;
+    for (index, (policy, outcomes)) in policies.iter().enumerate() {
+        if index == 4 && !hindsight_complete {
+            println!("| {policy} | — | — | — | — | — | — | — | — | — | — | — |");
+        } else {
+            print_execution_summary(policy, outcomes, index != 4);
+        }
+    }
     println!(
         "\nMeans are across seeds; longest work is the maximum across seeds. Weighted tardiness includes time accrued by unfinished tasks through the cutoff. Slack is measured only on completed tasks with deadlines."
     );
+    println!(
+        "\nHiGHS certifies at least {unavoidable} unavoidable misses out of {deadlines} deadlines (at most {} on-time completions). This capacity relaxation omits dependencies, chunk rules and policy-dependent missed sessions.",
+        deadlines - unavoidable,
+    );
+    if hindsight_complete {
+        println!(
+            "AdaptiveOrdo completed {adaptive_on_time} deadlines on time; the feasible hindsight schedule completed {hindsight_on_time}. The gap is {} additional on-time completions in hindsight, with {} completions between hindsight and the certified ceiling. Hindsight uses future information and does not replay policy-dependent missed sessions.",
+            hindsight_on_time as i128 - adaptive_on_time as i128,
+            deadlines - unavoidable - hindsight_on_time,
+        );
+    } else {
+        println!(
+            "A feasible hindsight schedule was not found for every seed; aggregate hindsight metrics are unavailable."
+        );
+    }
     Ok(())
 }
 
-fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome]) {
+fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome], online: bool) {
     let total = |value: fn(&ExecutionOutcome) -> usize| outcomes.iter().map(value).sum::<usize>();
     let sum = |value: fn(&ExecutionOutcome) -> f64| outcomes.iter().map(value).sum::<f64>();
     let n = outcomes.len() as f64;
@@ -478,8 +522,13 @@ fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome]) {
         .max()
         .unwrap_or_default();
     let histories = outcomes.iter().filter(|o| o.history_preserved).count();
+    let stability = if online {
+        format!("{:.0}", sum(|o| o.cumulative_stability_cost))
+    } else {
+        "—".into()
+    };
     println!(
-        "| {policy} | {:.0} | {:.1}% | {slack} | {} / {} | {} | {} | {:.3} | {} | {longest} | {:.0} | {histories}/{} |",
+        "| {policy} | {:.0} | {:.1}% | {slack} | {} / {} | {} | {} | {:.3} | {} | {longest} | {stability} | {histories}/{} |",
         sum(|o| o.cumulative_weighted_tardiness),
         100.0 * sum(|o| o.on_time_completion_rate) / n,
         total(|o| o.completed_tasks),
@@ -488,7 +537,6 @@ fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome]) {
         total(|o| o.pathological_short_splits),
         sum(|o| o.daily_workload_cv) / n,
         total(|o| o.days_over_80_percent_capacity),
-        sum(|o| o.cumulative_stability_cost),
         outcomes.len(),
     );
 }

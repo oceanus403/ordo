@@ -49,7 +49,7 @@ impl ObjectiveWeights {
         let capacity = availability(problem, problem.horizon_start, problem.horizon_end).max(1.0);
         let ideal = problem.execution_profile.ideal();
         let (mut work, mut cognitive, mut priority_work) = (0.0, 0.0, 0.0);
-        let (mut due_work, mut pressures, mut uncertainty, mut risk_mass) = (0.0, 0.0, 0.0, 0.0);
+        let (mut due_work, mut pressures, mut variance, mut risk_scale) = (0.0, 0.0, 0.0, 0.0);
         let (mut deadline_mass, mut study, mut study_scale) = (0.0, 0.0, 0.0);
         let mut contexts = HashSet::new();
         for (i, task) in problem.tasks.iter().enumerate() {
@@ -58,6 +58,9 @@ impl ObjectiveWeights {
                 continue;
             }
             let load = cognitive_load(task);
+            let sigma =
+                d / task.duration.expected_minutes().max(1) as f64 * task.duration.std_dev();
+            variance += sigma * sigma;
             work += d;
             cognitive += d * load;
             priority_work += d * valid_weight(task.priority);
@@ -88,9 +91,7 @@ impl ObjectiveWeights {
                 let due_slack = (availability(problem, es, due.time) - d).max(0.0);
                 pressures += d * d / (d + slack.min(due_slack));
                 deadline_mass += d * (valid_weight(task.priority) + deadline_weight(task));
-                uncertainty +=
-                    d * (task.duration.std_dev() / task.duration.mean().max(1.0)).clamp(0.0, 1.0);
-                risk_mass += d * deadline_weight(task);
+                risk_scale += sigma * risk_weight(task);
             }
         }
         let work = work.max(1.0);
@@ -101,7 +102,13 @@ impl ObjectiveWeights {
             } else {
                 0.0
             },
-            risk_cvar: (uncertainty / due_work.max(1.0)) / risk_mass.max(1.0),
+            risk_cvar: if variance > 0.0 && deadline_mass > 0.0 {
+                // One aggregate standard-deviation loss is a meaningful
+                // trade-off, even when relative uncertainty is modest.
+                (due_work / work) / risk_scale.max(variance.sqrt()).max(1.0)
+            } else {
+                0.0
+            },
             context_switch: (1.0 - (contexts.len().max(1) as f64).recip()) * ideal
                 / cognitive_scale,
             energy_loss: 1.0 / cognitive_scale,
@@ -366,7 +373,7 @@ pub fn evaluate(
     result.risk_cvar = deadline_risks(problem, &plan, &ProactiveConfig::default())
         .into_iter()
         .map(|risk| {
-            deadline_weight(&problem.tasks[plan.index[&risk.task_id]]) * risk.expected_tardiness
+            risk_weight(&problem.tasks[plan.index[&risk.task_id]]) * risk.expected_tardiness
         })
         .sum();
     result.makespan = span(problem.horizon_start, last_end) as f64;
@@ -375,6 +382,15 @@ pub fn evaluate(
 
 pub(crate) fn cognitive_load(task: &Task) -> f64 {
     valid_weight(task.cognitive_load).min(1.0)
+}
+
+pub(crate) fn risk_weight(task: &Task) -> f64 {
+    let declared = deadline_weight(task);
+    if declared == 0.0 && task.deadline.is_some_and(|d| d.kind == DeadlineKind::Hard) {
+        valid_weight(task.priority)
+    } else {
+        declared
+    }
 }
 
 pub(crate) fn attention_switch(

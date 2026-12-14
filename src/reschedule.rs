@@ -45,6 +45,77 @@ pub struct RescheduleResult {
     pub stats: Option<SolveStats>,
 }
 
+/// Online estimate of the multiplicative duration bias. Supply each observed
+/// task once, using its original, unadjusted estimate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiasTracker {
+    factor: f64,
+}
+
+impl Default for BiasTracker {
+    fn default() -> Self {
+        Self { factor: 1.0 }
+    }
+}
+
+impl BiasTracker {
+    pub fn observe(&mut self, estimated: Minute, realized: Minute) {
+        if estimated > 0 && realized > 0 {
+            let observation = (realized as f64 / estimated as f64).clamp(0.85, 1.5);
+            self.factor += 0.2 * (observation - self.factor);
+        }
+    }
+
+    pub fn factor(self) -> f64 {
+        self.factor
+    }
+
+    pub fn adjust(self, duration: DurationDist) -> DurationDist {
+        let scale = |minutes: Minute| (minutes as f64 * self.factor).round() as Minute;
+        match duration {
+            DurationDist::Deterministic(minutes) => DurationDist::Deterministic(scale(minutes)),
+            DurationDist::Pert {
+                optimistic,
+                likely,
+                pessimistic,
+            } => DurationDist::Pert {
+                optimistic: scale(optimistic),
+                likely: scale(likely),
+                pessimistic: scale(pessimistic),
+            },
+        }
+    }
+
+    /// Recalibrate on a copy, without compounding estimates or rewriting
+    /// reserved work. Right-shift-only does not use the learned bias.
+    pub fn reschedule(
+        self,
+        problem: &Problem,
+        baseline: &Schedule,
+        now: Minute,
+        policy: ReschedulePolicy,
+        seed: u64,
+    ) -> Result<RescheduleResult, Conflict> {
+        let mut problem = problem.clone();
+        if matches!(policy, ReschedulePolicy::Adaptive { .. }) {
+            for task in &mut problem.tasks {
+                if task.progress_done == 0
+                    && task.fixed_start.is_none()
+                    && !task.locked
+                    && baseline
+                        .get(task.id)
+                        .and_then(ScheduledTask::start)
+                        .is_none_or(|at| at >= now)
+                {
+                    task.duration = self.adjust(task.duration);
+                }
+            }
+        }
+        let weights = ObjectiveWeights::calibrate(&problem);
+        reschedule(&problem, baseline, now, policy, &weights, seed)
+    }
+}
+
 fn historical(schedule: &Schedule, id: TaskId, now: Minute) -> Vec<ScheduledChunk> {
     let mut chunks: Vec<_> = schedule
         .get(id)

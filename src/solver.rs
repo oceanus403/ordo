@@ -5,11 +5,12 @@ use crate::model::{
 };
 use crate::objective::{
     Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
-    daily_capacity, daily_cost, each_day, evaluate, fragmentation,
+    daily_capacity, daily_cost, each_day, evaluate, fragmentation, risk_weight,
 };
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
 use crate::uncertainty::{
-    ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, span, stream_seed,
+    ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, recommended_buffer,
+    span, stream_seed,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -375,7 +376,15 @@ impl<'a> Engine<'a> {
                 starts.push(i128::from(base));
             }
             if let Some(deadline) = task.deadline {
-                starts.push(i128::from(deadline.time) - i128::from(dur));
+                let latest = i128::from(deadline.time) - i128::from(dur);
+                starts.push(latest);
+                let buffer = recommended_buffer(
+                    &[task.duration],
+                    ProactiveConfig::default().confidence_level,
+                );
+                if buffer > 0 {
+                    starts.push(latest - i128::from(buffer));
+                }
             }
             if cognitive_load(task) >= 0.3 {
                 for window in free
@@ -592,7 +601,7 @@ impl<'a> Engine<'a> {
             } else {
                 sd * (late / sd.max(1e-9)).exp() * 0.4
             };
-            (tardy(t, end), deadline_weight(t) * risk)
+            (tardy(t, end), risk_weight(t) * risk)
         });
         let profile = self.problem.execution_profile;
         let load = cognitive_load(t);
@@ -1192,7 +1201,7 @@ impl ExactSearch<'_, '_> {
             if let Some(deadline) = task.deadline {
                 // Expected positive tardiness is at least positive planned tardiness.
                 bound.risk_cvar +=
-                    deadline_weight(task) * span(deadline.time, optimistic_end).max(0) as f64;
+                    risk_weight(task) * span(deadline.time, optimistic_end).max(0) as f64;
             }
             bound.makespan = bound.makespan.max(span(start, optimistic_end) as f64);
         }

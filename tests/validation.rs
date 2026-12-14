@@ -7,10 +7,10 @@ use ordo::model::{
 };
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
-use ordo::reschedule::ReschedulePolicy;
+use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
-    ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
+    ExecutionSimConfig, generate_unseen_workload, simulate_long_running, solve_clairvoyant,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
@@ -121,9 +121,14 @@ fn unseen_execution_replays_compare_realized_tardiness() {
     {
         let result = simulate_long_running(seed, utilization, &config);
         eprintln!("seed {seed} at {utilization}: {result:?}");
+        let upper = result.clairvoyant.on_time_upper_bound();
+        let hindsight = result.clairvoyant.hindsight.as_ref().unwrap();
+        assert!(hindsight.history_preserved);
+        assert!(hindsight.on_time_completion_rate <= upper);
         let a = result.adaptive;
         let b = result.right_shift;
-        for outcome in [&a, &b] {
+        for outcome in [&a, &b, &result.buffered, &result.periodic] {
+            assert!(outcome.on_time_completion_rate <= upper);
             assert!(outcome.history_preserved);
             assert!(outcome.observed_overruns > 0);
             assert!(outcome.interrupted_days > 0);
@@ -146,12 +151,92 @@ fn empty_execution_has_no_fabricated_completion_or_slack() {
     };
     let result = simulate_long_running(101, 0.50, &config);
     assert_eq!(result.right_shift, result.adaptive);
+    assert_eq!(result.buffered, result.periodic);
+    assert_eq!(result.clairvoyant.on_time_upper_bound(), 0.0);
+    assert_eq!(
+        result.clairvoyant.hindsight.as_ref(),
+        Some(&result.adaptive)
+    );
     let outcome = result.adaptive;
     assert!(outcome.history_preserved);
     assert_eq!(outcome.completed_tasks, 0);
     assert_eq!(outcome.unfinished_tasks, 0);
     assert_eq!(outcome.average_deadline_slack, None);
     assert_eq!(outcome.cumulative_weighted_tardiness, 0.0);
+}
+
+#[test]
+fn clairvoyant_capacity_bound_proves_misses_on_overloaded_realizations() {
+    let config = ExecutionSimConfig {
+        days: 1,
+        estimation_bias: 0.75,
+        overrun_prob: 0.0,
+        interruption_prob: 1.0,
+        missed_session_prob: 0.0,
+        deadline_shift_prob: 0.0,
+        ..ExecutionSimConfig::default()
+    };
+    let bound = solve_clairvoyant(101, 0.95, &config);
+    assert!(bound.unavoidable_misses > 0, "{bound:?}");
+    assert!(bound.on_time_upper_bound() < 1.0);
+}
+
+#[test]
+fn bias_learning_ignores_invalid_samples_and_scales_nominal_estimates() {
+    let mut bias = BiasTracker::default();
+    bias.observe(0, 130);
+    bias.observe(100, 0);
+    assert_eq!(bias.factor(), 1.0);
+    for _ in 0..20 {
+        bias.observe(100, 125);
+    }
+    assert_eq!(
+        bias.adjust(DurationDist::Deterministic(100)),
+        DurationDist::Deterministic(125)
+    );
+    for _ in 0..40 {
+        bias.observe(1, 1_000);
+    }
+    assert!(bias.factor() > 1.49 && bias.factor() <= 1.5);
+}
+
+#[test]
+fn calibrated_risk_leaves_slack_despite_an_energy_incentive_to_finish_at_the_deadline() {
+    let mut problem = generate_unseen_workload(101, 1, 0.42);
+    problem.tasks.truncate(1);
+    problem.dependencies.clear();
+    problem.study_plans.clear();
+    let t = &mut problem.tasks[0];
+    t.release = 0;
+    t.duration = DurationDist::Pert {
+        optimistic: 25,
+        likely: 40,
+        pessimistic: 55,
+    };
+    t.cognitive_load = 1.0;
+    t.deadline.as_mut().unwrap().time = 75;
+    problem.calendar = Calendar::new(
+        vec![TimeWindow { start: 0, end: 75 }],
+        vec![
+            ordo::model::EnergySlot {
+                start: 0,
+                end: 35,
+                focus: 0.0,
+            },
+            ordo::model::EnergySlot {
+                start: 35,
+                end: 75,
+                focus: 1.0,
+            },
+        ],
+    );
+    problem.horizon_end = 75;
+    let mut config = SolverConfig::for_problem(&problem);
+    let with_risk = solve(&problem, &config).unwrap();
+    config.weights.risk_cvar = 0.0;
+    let without_risk = solve(&problem, &config).unwrap();
+    assert_eq!(without_risk.schedule.tasks[0].end(), Some(75));
+    assert!(with_risk.schedule.tasks[0].end().unwrap() < 75);
 }
 
 #[test]

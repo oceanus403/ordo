@@ -23,9 +23,9 @@ Ordo uses `good_lp` with HiGHS for mixed-integer linear programming (MILP), `ray
 ## Scheduling algorithms
 
 - **Constraint propagation:** Bellman–Ford on a Simple Temporal Network (STN) handles minimum and maximum lags for finish-to-start, start-to-start, and finish-to-finish dependencies. Calendar projection and bidirectional $O(n^2)$ unary edge-finding per pass tighten bounds and detect overloads.
-- **Uncertainty:** PERT duration estimates inform root-sum-of-squares (RSS) buffers along precedence and resource chains, accounting for intervening slack. The analytical objective estimates expected positive tardiness. Parallel Monte Carlo replay draws PERT-Beta or lognormal stress durations, then aggregates in rollout order for reproducible on-time probability and CVaR-90 (mean weighted tardiness in the worst decile).
+- **Uncertainty and proactive slack:** PERT duration estimates inform root-sum-of-squares (RSS) buffers along precedence and resource chains, accounting for intervening slack. The analytical objective (`risk_cvar` in the API) estimates expected positive tardiness, not conditional CVaR. Calibration normalizes that cost by the scale of duration uncertainty, and search considers placements that finish ahead of deadlines by a confidence-based buffer alongside the usual placements. These are soft preferences, not guarantees. Separately, parallel Monte Carlo replay draws PERT-Beta or lognormal stress durations for reproducible estimates of on-time probability and CVaR-90 (mean weighted tardiness in the worst decile).
 - **Optimization:** A parallel calendar-aware portfolio seeds the search with EDF, MSF, WSPT, ATCS-inspired, and regret-2 schedules. Adaptive large neighborhood search (ALNS) uses five destroy and four repair operators, late acceptance hill climbing (LAHC), and simulated-annealing escapes. Local search, branch-and-bound, and time-bounded HiGHS fix-and-optimize refine subsets. Optional parallel ALNS restarts merge their non-dominated trade-offs into a bounded Pareto archive.
-- **Rolling-horizon repair:** Overruns, arrivals, cancellations, deadline changes, and calendar blocks trigger an order-preserving right shift. Adaptive repair can warm-start from that plan and improve it under a stability penalty while preserving completed and in-progress history.
+- **Rolling-horizon repair:** Overruns, arrivals, cancellations, deadline changes, and calendar blocks can trigger an order-preserving right shift. Adaptive repair can warm-start from that plan and improve it under a stability penalty while preserving completed and in-progress history. [`BiasTracker`](src/reschedule.rs) learns an exponential moving average of observed durations divided by their original estimates. Adaptive replay applies the bounded factor (0.85–1.5) to unstarted work, retains uncertainty where it still applies, and keeps calibrated fatigue, fragmentation, and workload-balance costs active.
 - **MILP:** HiGHS, via `good_lp`, optimizes a deterministic linear objective over weighted tardiness, window-average energy loss, stability, and makespan. This proof of optimality does not cover Ordo's full objective. Movable tasks must be contiguous; fix-and-optimize can keep existing split placements outside the free set.
 
 ## Human execution
@@ -117,29 +117,31 @@ Six seeded 10-day workloads span 42–74% target utilization and mix project dep
 
 | Seed | Target utilization | Calibrated score (EDF → Ordo; lower is better) |
 |---:|---:|---:|
-| 101 | 42% | 0.676391 → 0.422609 |
-| 307 | 50% | 0.658665 → 0.493852 |
-| 509 | 58% | 0.677756 → 0.549131 |
-| 701 | 63% | 0.680276 → 0.524056 |
-| 907 | 69% | 0.729445 → 0.588306 |
-| 1103 | 74% | 0.719406 → 0.611831 |
+| 101 | 42% | 0.676391 → 0.430176 |
+| 307 | 50% | 0.658665 → 0.482115 |
+| 509 | 58% | 0.677756 → 0.550782 |
+| 701 | 63% | 0.680276 → 0.531922 |
+| 907 | 69% | 0.729445 → 0.572015 |
+| 1103 | 74% | 0.719406 → 0.613582 |
 
-All six default plans were feasible with zero tardy tasks and zero pathological split episodes, but minimum deadline slack was zero on every fixture.
+All six default plans were feasible with zero tardy tasks and zero pathological split episodes, but minimum deadline slack was still zero on every fixture. Previously, the unseen workload estimates were deterministic and replay discarded any remaining duration uncertainty, so risk calibration could not reward positive slack. The new risk term changes that trade-off, but taking the minimum over all deadlines still reveals at least one unbuffered deadline per workload.
 
-The 12-day paired replay uses the same seed and utilization pairs. Both policies start from the same plan and share underlying durations and disruption times. The simulation includes biased duration estimates, overruns, interruptions with urgent work, missed sessions, and tighter deadlines. Adaptive replay uses the default calibrated solver without retuning.
+The 12-day paired replay uses the same seed and utilization pairs. Online policies share underlying durations and disruption times: biased estimates, overruns, interruptions with urgent arrivals, missed sessions, and tighter deadlines. A missed-session shock skips the next eligible session, so it can affect a different task under each policy.
 
-| Realized metric | Right shift only | Adaptive Ordo |
-|---|---:|---:|
-| Cumulative weighted tardiness | 2,840,356 | 1,816,791 |
-| On-time completion rate (mean across seeds) | 29.1% | 33.1% |
-| Deadline slack on completed tasks (mean across seeds, min) | −1,113 | −723 |
-| Completed / unfinished tasks | 394 / 97 | 416 / 75 |
-| Inherently short tasks | 77 | 73 |
-| Pathological split episodes | 322 | 345 |
-| Daily workload CV (mean across seeds) | 0.352 | 0.276 |
-| Days above 80% of available capacity | 14 | 18 |
-| Longest continuous work (max across seeds, min) | 285 | 285 |
-| Cumulative stability cost | 129,753 | 118,856 |
-| Execution history preserved | 6/6 | 6/6 |
+- **RightShiftOnly:** After planning once, repair by shifting existing work later.
+- **BufferedRightShift:** Reserve critical-chain buffers in the initial plan, then use right-shift repair.
+- **PeriodicReopt:** Reoptimize at the start of each day without a stability penalty or online bias learning; use right-shift repair for interruptions between daily solves.
+- **AdaptiveOrdo:** Reoptimize during rolling execution with calibrated uncertainty and human-execution costs, stability regularization, and online bias learning.
+- **ClairvoyantBound:** Ordo finds a feasible hindsight schedule knowing actual durations, calendar interruptions, urgent arrivals at their realized release times, and tightened deadlines. It does not simulate policy-dependent missed sessions. Separately, HiGHS maximizes the on-time count under necessary calendar-capacity constraints; by relaxing dependency and chunk constraints, this gives an upper bound on on-time completions and a lower bound on unavoidable misses.
 
-In this release run, Adaptive Ordo reduced realized weighted tardiness on all six seed pairs, by 36.0% overall. It completed 22 more tasks, but also recorded 23 more split episodes and four more high-utilization days. Neither policy prevented long continuous stretches or eliminated missed deadlines. Weighted tardiness includes time accrued by unfinished tasks through the cutoff, and slack is measured only for completed tasks with deadlines. The seeds fix the workload and disruptions, but replay totals can vary across runs; the default solver uses time-limited HiGHS refinements. These synthetic replays show a trade-off, not a guarantee on live workloads.
+| Policy | Weighted tardiness | Mean on-time rate | Mean deadline slack (min) | Completed / unfinished | Inherently short tasks | Pathological split episodes | Mean daily workload CV | Days above 80% capacity | Longest continuous work (min) | Stability cost | History preserved |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
+| RightShiftOnly | 5448776 | 19.5% | -2043 | 305 / 186 | 49 | 515 | 0.361 | 1 | 266 | 1255735 | 6/6 |
+| BufferedRightShift | 5175115 | 18.6% | -1815 | 303 / 188 | 54 | 499 | 0.378 | 3 | 210 | 1356960 | 6/6 |
+| PeriodicReopt | 3975447 | 25.2% | -1555 | 364 / 127 | 67 | 577 | 0.284 | 4 | 266 | 2201576 | 6/6 |
+| AdaptiveOrdo | 2930934 | 36.4% | -1101 | 396 / 95 | 103 | 429 | 0.337 | 11 | 264 | 1780836 | 6/6 |
+| ClairvoyantBound | 14288 | 99.0% | 809 | 490 / 1 | 191 | 4 | 0.099 | 35 | 285 | — | 6/6 |
+
+**Overload vs. online gap:** HiGHS certified at least **2 unavoidable misses** among **461 deadline-bearing tasks**, so at most **459** could finish on time. The feasible hindsight schedule completed **456** on time versus **162** for AdaptiveOrdo: **294** additional on-time completions in hindsight, with **3** still between hindsight and the certified ceiling. That gap is not purely an algorithm deficit: the offline schedule knows future events and does not face policy-dependent missed sessions. The earlier 33.1% result is not a controlled before/after comparison because planning visibility, deadline updates, and the treatment of observed overruns changed.
+
+AdaptiveOrdo had the best on-time rate and fewest pathological split episodes among online policies. Compared with daily reoptimization, it reduced weighted tardiness by **26.3%**, but produced more high-utilization days and a higher daily workload CV. It still ran continuous stretches of up to 264 minutes. Means are across seeds; longest work is the maximum. Weighted tardiness includes time accrued by unfinished tasks through the cutoff, and slack is measured only for completed tasks with deadlines. The seeds fix the workloads and disruptions, but totals can vary because the solver uses time-limited HiGHS refinements.
