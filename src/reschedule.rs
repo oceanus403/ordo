@@ -5,7 +5,7 @@ use crate::model::{
 use crate::objective::{ObjectiveVector, ObjectiveWeights};
 use crate::propagate::Conflict;
 use crate::solver::{SolveStats, SolverConfig, conflict, right_shift, solve_with_warm_start};
-use crate::uncertainty::span;
+use crate::uncertainty::{ProactiveConfig, analytical_deadline_risk, span};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScheduleEvent {
@@ -113,6 +113,38 @@ impl BiasTracker {
         }
         let weights = ObjectiveWeights::calibrate(&problem);
         reschedule(&problem, baseline, now, policy, &weights, seed)
+    }
+}
+
+/// Approximate the tail for a task observed to be unfinished after `done`
+/// minutes. Keep the remaining support distinct from time already worked.
+pub(crate) fn unfinished_duration(total: DurationDist, done: Minute) -> DurationDist {
+    if let DurationDist::Pert {
+        optimistic,
+        likely,
+        pessimistic,
+    } = total
+        && pessimistic > done
+    {
+        return DurationDist::Pert {
+            optimistic: optimistic.saturating_sub(done).max(1),
+            likely: likely.saturating_sub(done).max(1),
+            pessimistic: pessimistic.saturating_sub(done),
+        };
+    }
+    let nominal = total.expected_minutes();
+    if nominal > done {
+        return DurationDist::Deterministic(nominal.saturating_sub(done));
+    }
+    let extension = (nominal / 5).max(1);
+    if total.variance() > 0.0 {
+        DurationDist::Pert {
+            optimistic: 1,
+            likely: extension,
+            pessimistic: extension.saturating_mul(2),
+        }
+    } else {
+        DurationDist::Deterministic(extension)
     }
 }
 
@@ -449,6 +481,16 @@ fn complete_split(
     None
 }
 
+pub(crate) fn relaxed_stability(
+    stability: f64,
+    weights: &ObjectiveWeights,
+    projection: &ObjectiveVector,
+) -> f64 {
+    let pressure = weights.weighted_tardiness.max(0.0) * projection.weighted_tardiness
+        + weights.risk_cvar.max(0.0) * projection.risk_cvar;
+    stability / (1.0 + pressure)
+}
+
 pub fn reschedule(
     problem: &Problem,
     baseline: &Schedule,
@@ -492,12 +534,22 @@ pub fn reschedule(
             Err(repair_conflict(&working, &repaired.0))
         };
     };
-    if feasible && unchanged_tardiness {
+    let risk = ProactiveConfig::default();
+    let substantial_risk = weights.risk_cvar > 0.0
+        && analytical_deadline_risk(&working, &repaired.0, &risk)
+            .iter()
+            .any(|r| r.miss_probability > 1.0 - risk.confidence_level);
+    if feasible && unchanged_tardiness && repaired.1.weighted_tardiness == 0.0 && !substantial_risk
+    {
         return Ok(result(repaired, false, None));
     }
     let config = SolverConfig {
         weights: ObjectiveWeights {
-            stability: stability_weight,
+            stability: relaxed_stability(
+                stability_weight,
+                &ObjectiveWeights::calibrate(&working),
+                &repaired.1,
+            ),
             ..*weights
         },
         iterations,
@@ -650,6 +702,32 @@ mod tests {
         assert_eq!(position(&r.schedule, 3), (22, 27));
         assert_eq!(position(&r.schedule, 4), (35, 40));
         assert_eq!(r.stability_cost, 12.0);
+    }
+
+    #[test]
+    fn deadline_pressure_relaxes_stability_and_unfinished_work_keeps_uncertainty() {
+        let weights = ObjectiveWeights::default();
+        let mut projected = ObjectiveVector::default();
+        assert_eq!(relaxed_stability(2.0, &weights, &projected), 2.0);
+        projected.risk_cvar = 2.0;
+        let stressed = relaxed_stability(2.0, &weights, &projected);
+        assert!(stressed > 0.0 && stressed < 2.0);
+        projected.weighted_tardiness = 20.0;
+        assert!(relaxed_stability(2.0, &weights, &projected) < stressed);
+        let total = DurationDist::Pert {
+            optimistic: 60,
+            likely: 90,
+            pessimistic: 120,
+        };
+        let remaining = unfinished_duration(total, 40);
+        assert_eq!(remaining.expected_minutes(), 50);
+        assert_eq!(remaining.variance(), total.variance());
+        let late = unfinished_duration(total, 121);
+        assert!(late.expected_minutes() > 0 && late.variance() > 0.0);
+        assert_eq!(
+            unfinished_duration(DurationDist::Deterministic(10), 4),
+            DurationDist::Deterministic(6)
+        );
     }
 
     #[test]

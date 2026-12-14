@@ -134,6 +134,8 @@ The 12-day paired replay uses the same seed and utilization pairs. Online polici
 - **AdaptiveOrdo:** Reoptimize during rolling execution with calibrated uncertainty and human-execution costs, stability regularization, and online bias learning.
 - **ClairvoyantBound:** Ordo finds a feasible hindsight schedule knowing actual durations, calendar interruptions, urgent arrivals at their realized release times, and tightened deadlines. It does not simulate policy-dependent missed sessions. Separately, HiGHS maximizes the on-time count under necessary calendar-capacity constraints; by relaxing dependency and chunk constraints, this gives an upper bound on on-time completions and a lower bound on unavoidable misses.
 
+The following five-way table is the **legacy AdaptiveOrdo** benchmark, retained as a baseline. The current `--generalization` command runs the updated AdaptiveOrdo policy.
+
 | Policy | Weighted tardiness | Mean on-time rate | Mean deadline slack (min) | Completed / unfinished | Inherently short tasks | Pathological split episodes | Mean daily workload CV | Days above 80% capacity | Longest continuous work (min) | Stability cost | History preserved |
 |---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
 | RightShiftOnly | 5448776 | 19.5% | -2043 | 305 / 186 | 49 | 515 | 0.361 | 1 | 266 | 1255735 | 6/6 |
@@ -145,3 +147,48 @@ The 12-day paired replay uses the same seed and utilization pairs. Online polici
 **Overload vs. online gap:** HiGHS certified at least **2 unavoidable misses** among **461 deadline-bearing tasks**, so at most **459** could finish on time. The feasible hindsight schedule completed **456** on time versus **162** for AdaptiveOrdo: **294** additional on-time completions in hindsight, with **3** still between hindsight and the certified ceiling. That gap is not purely an algorithm deficit: the offline schedule knows future events and does not face policy-dependent missed sessions. The earlier 33.1% result is not a controlled before/after comparison because planning visibility, deadline updates, and the treatment of observed overruns changed.
 
 AdaptiveOrdo had the best on-time rate and fewest pathological split episodes among online policies. Compared with daily reoptimization, it reduced weighted tardiness by **26.3%**, but produced more high-utilization days and a higher daily workload CV. It still ran continuous stretches of up to 264 minutes. Means are across seeds; longest work is the maximum. Weighted tardiness includes time accrued by unfinished tasks through the cutoff, and slack is measured only for completed tasks with deadlines. The seeds fix the workloads and disruptions, but totals can vary because the solver uses time-limited HiGHS refinements.
+
+### Fairness audit and adaptive-policy ablation
+
+```sh
+cargo run --release --bin ordo-bench -- --ablation
+```
+
+This opt-in study takes several minutes. First it replays the six original 12-day workloads with legacy AdaptiveOrdo, removing one source of disruption at a time. The original task cohort excludes urgent arrivals so its denominator stays fixed. The recorded run produced:
+
+| Counterfactual | On time | On time (original cohort) | Weighted tardiness | Dependency-blocked minutes |
+|---|---:|---:|---:|---:|
+| Legacy online, all disruptions | 164/461 | 149/438 | 2,918,812 | 8,238 |
+| No duration error | 441/461 | 421/438 | 87,840 | 174 |
+| No missed sessions | 191/461 | 175/438 | 2,498,664 | 7,331 |
+| No interruptions or urgent arrivals | 144/438 | 144/438 | 3,171,024 | 9,931 |
+| No deadline tightening | 164/461 | 147/438 | 2,970,526 | 8,696 |
+| No disruptions | 438/438 | 438/438 | 0 | 0 |
+| Full hindsight | 456/461 | 433/438 | 14,288 | — |
+| Matched-capacity hindsight | 454/461 | 432/438 | 16,880 | — |
+
+**Duration error was the dominant tested driver.** The legacy schedule lost 8,238 planned work minutes because a predecessor was still unfinished when a successor's session began. Setting realized durations equal to the estimates reduced this loss to 174 minutes and recovered 277 on-time completions. The effects are not additive: changing one disruption also changes the schedule exposed to the others.
+
+**Fairness:** Both hindsight variants use the same reporting cutoff and final deadlines as the online replay. The matched-capacity variant also blocks the exact 600 minutes of skipped sessions from that legacy replay, lowering feasible hindsight from 456/461 to **454/461**. HiGHS certified at least two unavoidable misses in either variant. The remaining gap is not a measure of what an online policy could necessarily recover: both hindsight variants know actual durations and future events, and the matched blocks are specific to the legacy schedule.
+
+The controlled ablation uses the same six original workloads and four fresh held-out workloads (2047 at 46%, 3253 at 56%, 4787 at 66%, and 6131 at 76%). Time-limited exact refinement is disabled in every arm. Each ablation removes one component from Full; differences are not additive. The carried-bias arm also changes whether urgent tasks contribute to bias learning, so it does not isolate PERT continuation alone.
+
+| Adaptive variant | Original: on time | Original: weighted tardiness | Held out: on time | Held out: weighted tardiness |
+|---|---:|---:|---:|---:|
+| Legacy | 194/461 | 2,727,260 | 103/328 | 3,196,993 |
+| No bias EMA | 168/461 | 2,298,405 | 93/328 | 2,733,118 |
+| No dynamic stability relaxation | 249/461 | 1,639,636 | 120/328 | 2,228,790 |
+| No anticipatory reserve | 251/461 | 1,563,768 | 127/328 | 1,961,745 |
+| No midday recovery replan | 185/461 | 2,582,797 | 115/328 | 2,898,707 |
+| No carried bias / PERT continuation | 222/461 | 1,849,359 | 112/328 | 2,402,870 |
+| Full AdaptiveOrdo | 230/461 | 1,604,718 | 144/328 | 1,911,669 |
+
+Full cut weighted tardiness by **41.2% on the original workloads** and **40.2% on the held-out workloads** versus legacy. On-time completions improved on all four held-out seeds (29→35, 35→36, 24→40, and 15→33), from **103 to 144 out of 328** overall. Midday recovery improved deadline outcomes in both cohorts; the benefits of reserve and stability relaxation varied by cohort.
+
+| Workload quality (Legacy → Full) | Original | Held out |
+|---|---:|---:|
+| Mean daily workload CV | 0.322 → 0.240 | 0.334 → 0.277 |
+| Pathological split episodes | 428 → 453 | 273 → 294 |
+| Longest continuous work (min) | 285 → 277 | 221 → 261 |
+
+Full made daily loads more even but did not preserve every workload metric: both cohorts had more split episodes, and the longest held-out stretch grew by 40 minutes. No tested variant avoided all workload regressions in both cohorts.

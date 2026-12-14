@@ -6,9 +6,9 @@ use crate::model::{
     ProjectId, RecurrenceRule, RecurringActivity, Schedule, ScheduledChunk, ScheduledTask,
     SplitPolicy, StudyPlan, StudyPlanId, TaskId, TimeWindow,
 };
-use crate::objective::evaluate;
-use crate::reschedule::BiasTracker;
-use crate::solver::{SolverConfig, right_shift, solve, solve_with_warm_start};
+use crate::objective::{evaluate, recovery_reserve};
+use crate::reschedule::{BiasTracker, relaxed_stability, unfinished_duration};
+use crate::solver::{SolverConfig, buffered_deadline, right_shift, solve, solve_with_warm_start};
 use crate::uncertainty::{ProactiveConfig, compute_buffers};
 use good_lp::{
     Expression, Solution, SolutionStatus, SolverModel, constraint, highs, variable, variables,
@@ -235,6 +235,11 @@ pub struct ExecutionOutcome {
     pub tightened_deadlines: usize,
     pub observed_overruns: usize,
     pub infeasible_replans: usize,
+    pub deadlined_tasks: usize,
+    pub on_time_tasks: usize,
+    pub on_time_known_tasks: usize,
+    pub missed_session_minutes: Minute,
+    pub dependency_blocked_minutes: Minute,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +278,95 @@ enum Policy {
     Adaptive,
 }
 
+#[derive(Clone, Copy)]
+struct AdaptiveFeatures {
+    dynamic_stability: bool,
+    reserve: bool,
+    recovery: bool,
+    learned_bias: bool,
+    carried_bias: bool,
+    timed_refinement: bool,
+}
+
+impl AdaptiveFeatures {
+    const LEGACY: Self = Self {
+        dynamic_stability: false,
+        reserve: false,
+        recovery: false,
+        learned_bias: true,
+        carried_bias: false,
+        timed_refinement: true,
+    };
+    const FULL: Self = Self {
+        dynamic_stability: true,
+        reserve: true,
+        recovery: true,
+        learned_bias: true,
+        carried_bias: true,
+        timed_refinement: true,
+    };
+}
+
+pub fn study_adaptive_ablation(
+    seed: u64,
+    utilization: f64,
+    config: &ExecutionSimConfig,
+) -> Vec<(&'static str, ExecutionOutcome)> {
+    let sim = simulation(seed, utilization, config);
+    [
+        ("legacy", AdaptiveFeatures::LEGACY),
+        (
+            "no_bias",
+            AdaptiveFeatures {
+                learned_bias: false,
+                ..AdaptiveFeatures::FULL
+            },
+        ),
+        (
+            "no_dynamic_stability",
+            AdaptiveFeatures {
+                dynamic_stability: false,
+                ..AdaptiveFeatures::FULL
+            },
+        ),
+        (
+            "no_reserve",
+            AdaptiveFeatures {
+                reserve: false,
+                ..AdaptiveFeatures::FULL
+            },
+        ),
+        (
+            "no_recovery",
+            AdaptiveFeatures {
+                recovery: false,
+                ..AdaptiveFeatures::FULL
+            },
+        ),
+        (
+            "no_carried_bias",
+            AdaptiveFeatures {
+                carried_bias: false,
+                ..AdaptiveFeatures::FULL
+            },
+        ),
+        ("full", AdaptiveFeatures::FULL),
+    ]
+    .into_iter()
+    .map(|(label, mut features)| {
+        features.timed_refinement = false;
+        let mut replay = Replay::new(sim.problem.clone(), &sim.actual, sim.urgent_start);
+        replay.features = features;
+        (
+            label,
+            replay
+                .run(&sim.events, Policy::Adaptive)
+                .finish(sim.problem.horizon_end),
+        )
+    })
+    .collect()
+}
+
 struct Simulation {
     problem: Problem,
     actual: Vec<Minute>,
@@ -291,6 +385,67 @@ fn trial(probability: f64, rng: &mut StdRng) -> bool {
     rng.random::<f64>() < probability
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutionStudy {
+    pub baseline: ExecutionOutcome,
+    pub no_duration_error: ExecutionOutcome,
+    pub no_session_skips: ExecutionOutcome,
+    pub no_interruptions_or_arrivals: ExecutionOutcome,
+    pub no_deadline_tightening: ExecutionOutcome,
+    pub no_disruptions: ExecutionOutcome,
+    pub full_hindsight: ClairvoyantBound,
+    /// Reuses the baseline replay's skipped work intervals as calendar blocks.
+    /// This matches the realized capacity of that replay, not all online policies.
+    pub matched_capacity_hindsight: ClairvoyantBound,
+}
+
+pub fn study_execution(seed: u64, utilization: f64, config: &ExecutionSimConfig) -> ExecutionStudy {
+    let sim = simulation(seed, utilization, config);
+    let censor = sim.problem.horizon_end;
+    let replay = |no_duration_error, no_session_skips, no_interruptions, no_tightening| {
+        let mut problem = sim.problem.clone();
+        let mut actual = sim.actual.clone();
+        let mut events = sim.events.clone();
+        if no_interruptions {
+            problem.tasks.truncate(sim.urgent_start);
+            actual.truncate(sim.urgent_start);
+        }
+        if no_duration_error {
+            for (observed, task) in actual.iter_mut().zip(&problem.tasks) {
+                *observed = task.remaining_duration();
+            }
+        }
+        for event in &mut events {
+            if no_session_skips {
+                event.miss_after = None;
+            }
+            if no_interruptions {
+                event.interruption = None;
+            }
+            if no_tightening {
+                event.tighten = None;
+            }
+        }
+        let mut replay = Replay::new(problem, &actual, sim.urgent_start);
+        replay.features = AdaptiveFeatures::LEGACY;
+        replay.run(&events, Policy::Adaptive).finish(censor)
+    };
+    let mut baseline = Replay::new(sim.problem.clone(), &sim.actual, sim.urgent_start);
+    baseline.features = AdaptiveFeatures::LEGACY;
+    let baseline = baseline.run(&sim.events, Policy::Adaptive);
+    let matched_capacity_hindsight = hindsight_bound(&sim, &baseline.skipped);
+    ExecutionStudy {
+        baseline: baseline.finish(censor),
+        no_duration_error: replay(true, false, false, false),
+        no_session_skips: replay(false, true, false, false),
+        no_interruptions_or_arrivals: replay(false, false, true, false),
+        no_deadline_tightening: replay(false, false, false, true),
+        no_disruptions: replay(true, true, true, true),
+        full_hindsight: hindsight_bound(&sim, &[]),
+        matched_capacity_hindsight,
+    }
+}
+
 /// All online policies see the same latent durations and exogenous day events.
 /// A missed-session shock skips the first movable session at or after its
 /// timestamp, so which task is affected can depend on the policy's schedule.
@@ -301,14 +456,16 @@ pub fn simulate_long_running(
 ) -> SimComparison {
     let sim = simulation(seed, target_utilization, config);
     let replay = |policy| {
-        Replay::new(sim.problem.clone(), &sim.actual, sim.urgent_start).run(&sim.events, policy)
+        Replay::new(sim.problem.clone(), &sim.actual, sim.urgent_start)
+            .run(&sim.events, policy)
+            .finish(sim.problem.horizon_end)
     };
     SimComparison {
         right_shift: replay(Policy::RightShift),
         buffered: replay(Policy::Buffered),
         periodic: replay(Policy::Periodic),
         adaptive: replay(Policy::Adaptive),
-        clairvoyant: hindsight_bound(&sim),
+        clairvoyant: hindsight_bound(&sim, &[]),
     }
 }
 
@@ -317,7 +474,7 @@ pub fn solve_clairvoyant(
     target_utilization: f64,
     config: &ExecutionSimConfig,
 ) -> ClairvoyantBound {
-    hindsight_bound(&simulation(seed, target_utilization, config))
+    hindsight_bound(&simulation(seed, target_utilization, config), &[])
 }
 
 fn simulation(seed: u64, target_utilization: f64, config: &ExecutionSimConfig) -> Simulation {
@@ -425,7 +582,7 @@ fn extend_horizon(problem: &mut Problem) {
     );
 }
 
-fn hindsight_bound(sim: &Simulation) -> ClairvoyantBound {
+fn hindsight_bound(sim: &Simulation, skipped: &[TimeWindow]) -> ClairvoyantBound {
     let mut problem = sim.problem.clone();
     let censor = problem.horizon_end;
     for event in &sim.events {
@@ -440,6 +597,9 @@ fn hindsight_bound(sim: &Simulation) -> ClairvoyantBound {
     }
     for task in &mut problem.tasks {
         task.duration = DurationDist::Deterministic(sim.actual[task.id.0]);
+    }
+    for &block in skipped {
+        problem.calendar.block_window(block);
     }
     let (deadlined_tasks, unavoidable_misses) = deadline_capacity_bound(&problem);
     let mut replay = Replay::new(problem, &sim.actual, sim.urgent_start);
@@ -613,6 +773,11 @@ struct Replay<'a> {
     history: Schedule,
     plan: Schedule,
     bias: BiasTracker,
+    plan_bias: BiasTracker,
+    bias_at_start: Vec<Option<BiasTracker>>,
+    skipped: Vec<TimeWindow>,
+    repair_needed: bool,
+    features: AdaptiveFeatures,
     outcome: ExecutionOutcome,
 }
 
@@ -637,6 +802,11 @@ impl<'a> Replay<'a> {
             completions: vec![None; actual.len()],
             plan: Schedule::default(),
             bias: BiasTracker::default(),
+            plan_bias: BiasTracker::default(),
+            bias_at_start: vec![None; actual.len()],
+            skipped: Vec::new(),
+            repair_needed: false,
+            features: AdaptiveFeatures::FULL,
             outcome: ExecutionOutcome {
                 history_preserved: true,
                 ..ExecutionOutcome::default()
@@ -645,6 +815,8 @@ impl<'a> Replay<'a> {
     }
 
     fn replan(&mut self, now: Minute, policy: Policy, morning: bool, initial: bool) {
+        self.repair_needed = false;
+        self.plan_bias = self.bias;
         let mut remaining = self.problem.clone();
         remaining.horizon_start = now;
         remaining
@@ -662,10 +834,22 @@ impl<'a> Replay<'a> {
                 t.fixed_start = None;
             }
             let done = self.progress[i];
-            if policy == Policy::Adaptive && done == 0 && t.fixed_start.is_none() {
-                t.duration = self.bias.adjust(t.duration);
+            if policy == Policy::Adaptive
+                && self.features.learned_bias
+                && t.fixed_start.is_none()
+                && (!self.features.carried_bias || i < self.urgent_start)
+            {
+                if done == 0 {
+                    t.duration = self.plan_bias.adjust(t.duration);
+                } else if self.features.carried_bias {
+                    t.duration = self.bias_at_start[i].unwrap_or_default().adjust(t.duration);
+                }
             }
-            t.progress_done = done;
+            if policy == Policy::Adaptive && self.features.carried_bias && done > 0 {
+                t.duration = unfinished_duration(t.duration, done);
+            } else {
+                t.progress_done = done;
+            }
             if t.remaining_duration() == 0 {
                 // We know it is unfinished, not its hidden actual duration.
                 let extension = (t.duration.std_dev().ceil() as Minute)
@@ -714,6 +898,7 @@ impl<'a> Replay<'a> {
                 .collect(),
         };
         let mut config = SolverConfig::for_problem(&remaining);
+        config.enable_exact_refinement = self.features.timed_refinement;
         let right = right_shift(&remaining, &baseline, &config.weights).ok();
         let result = if initial && policy == Policy::Buffered {
             buffered_plan(&remaining, &config)
@@ -725,6 +910,27 @@ impl<'a> Replay<'a> {
         } else if initial || policy == Policy::Adaptive || (morning && policy == Policy::Periodic) {
             if policy == Policy::Adaptive && !baseline.tasks.is_empty() {
                 config.baseline = Some(baseline.clone());
+                if self.features.dynamic_stability
+                    && let Some((_, projection)) = &right
+                {
+                    config.weights.stability =
+                        relaxed_stability(config.weights.stability, &config.weights, projection);
+                }
+            }
+            if policy == Policy::Adaptive && self.features.reserve {
+                let profile = remaining.execution_profile;
+                for task in &mut remaining.tasks {
+                    let reserve = recovery_reserve(task, profile);
+                    let needed = task.remaining_duration();
+                    if let Some(due) = &mut task.deadline
+                        && due.kind == DeadlineKind::Soft
+                        && let Some(target) =
+                            buffered_deadline(&remaining.calendar, task.release, due.time, reserve)
+                        && target.saturating_sub(task.release) >= needed
+                    {
+                        due.time = target;
+                    }
+                }
             }
             solve_with_warm_start(&remaining, &config, right.as_ref().map(|r| &r.0))
                 .ok()
@@ -771,20 +977,23 @@ impl<'a> Replay<'a> {
         for (index, &(start, planned_end, id)) in chunks.iter().enumerate() {
             let i = id.0;
             let mut end = planned_end.min(to);
-            if start < from
-                || end <= start
-                || self.completions[i].is_some()
-                || self.problem.dependencies.iter().any(|d| {
-                    d.to == id
-                        && self.completions[d.from.0].is_none_or(|done| done + d.min_lag > start)
-                })
-            {
+            if start < from || end <= start || self.completions[i].is_some() {
+                continue;
+            }
+            if self.problem.dependencies.iter().any(|d| {
+                d.to == id && self.completions[d.from.0].is_none_or(|done| done + d.min_lag > start)
+            }) {
+                self.outcome.dependency_blocked_minutes += end - start;
+                self.repair_needed = true;
                 continue;
             }
             let task = &self.problem.tasks[i];
             if task.fixed_start.is_none() && miss_after.is_some_and(|cutoff| start >= cutoff) {
                 *miss_after = None;
                 self.outcome.missed_sessions += 1;
+                self.outcome.missed_session_minutes += end - start;
+                self.skipped.push(TimeWindow { start, end });
+                self.repair_needed = true;
                 continue;
             }
             let estimate = task.remaining_duration();
@@ -808,6 +1017,9 @@ impl<'a> Replay<'a> {
                 end = to.min(next_start).min(window.end).min(chunk_limit).max(end);
             }
             let used = (end - start).min(self.actual[i] - prior);
+            if adaptive && prior == 0 && task.fixed_start.is_none() {
+                self.bias_at_start[i] = Some(self.plan_bias);
+            }
             let finish = start + used;
             self.outcome.history_preserved &= start >= previous_end;
             previous_end = finish;
@@ -817,16 +1029,23 @@ impl<'a> Replay<'a> {
             if self.actual[i] > estimate && prior < estimate && self.progress[i] >= estimate {
                 self.outcome.observed_overruns += 1;
             }
+            self.repair_needed |=
+                planned_end == last_planned_end[i] && self.progress[i] < self.actual[i];
             if self.progress[i] == self.actual[i] {
                 self.completions[i] = Some(finish);
             }
-            if adaptive && task.fixed_start.is_none() && self.completions[i].is_some() {
+            if adaptive
+                && self.features.learned_bias
+                && task.fixed_start.is_none()
+                && (!self.features.carried_bias || i < self.urgent_start)
+                && self.completions[i].is_some()
+            {
                 self.bias.observe(estimate, self.progress[i]);
             }
         }
     }
 
-    fn run(mut self, events: &[DayEvents], policy: Policy) -> ExecutionOutcome {
+    fn run(mut self, events: &[DayEvents], policy: Policy) -> Self {
         let adaptive = policy == Policy::Adaptive;
         for (day, event) in events.iter().enumerate() {
             let base = day as Minute * DAY;
@@ -843,12 +1062,31 @@ impl<'a> Replay<'a> {
                 self.problem.calendar.block_window(block);
                 self.outcome.interrupted_days += 1;
                 self.replan(block.end, policy, false, false);
-                self.execute(block.end, base + END, &mut missed, adaptive);
+                self.execute_day_tail(base, block.end, policy, &mut missed);
             } else {
-                self.execute(base + START, base + END, &mut missed, adaptive);
+                self.execute_day_tail(base, base + START, policy, &mut missed);
             }
         }
-        self.finish(events.len() as Minute * DAY)
+        self
+    }
+
+    fn execute_day_tail(
+        &mut self,
+        base: Minute,
+        from: Minute,
+        policy: Policy,
+        missed: &mut Option<Minute>,
+    ) {
+        let adaptive = policy == Policy::Adaptive;
+        if adaptive && self.features.recovery {
+            self.execute(from, base + LUNCH, missed, adaptive);
+            if self.repair_needed {
+                self.replan(base + AFTERNOON, policy, false, false);
+            }
+            self.execute(base + AFTERNOON, base + END, missed, adaptive);
+        } else {
+            self.execute(from, base + END, missed, adaptive);
+        }
     }
 
     fn finish(mut self, censor: Minute) -> ExecutionOutcome {
@@ -865,6 +1103,8 @@ impl<'a> Replay<'a> {
                 if let Some(end) = completed {
                     completed_deadlines += 1;
                     on_time += usize::from(end <= due.time);
+                    self.outcome.on_time_known_tasks +=
+                        usize::from(end <= due.time && task.id.0 < self.urgent_start);
                     slack += (due.time - end) as f64;
                 }
                 // Unfinished jobs contribute their accrued tardiness through the
@@ -879,6 +1119,8 @@ impl<'a> Replay<'a> {
         if deadline_count > 0 {
             self.outcome.on_time_completion_rate = on_time as f64 / deadline_count as f64;
         }
+        self.outcome.deadlined_tasks = deadline_count;
+        self.outcome.on_time_tasks = on_time;
         let mut executed = self.problem;
         executed.horizon_end = censor;
         for t in &mut executed.tasks {

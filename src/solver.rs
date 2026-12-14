@@ -2097,6 +2097,31 @@ pub(crate) fn right_shift(
     Ok(result)
 }
 
+/// End of the available-work interval that precedes a deadline by `reserve`
+/// usable minutes. Returns no target if the reserve cannot fit after release.
+pub(crate) fn buffered_deadline(
+    free: &Calendar,
+    release: Minute,
+    due: Minute,
+    mut reserve: Minute,
+) -> Option<Minute> {
+    if reserve <= 0 {
+        return None;
+    }
+    for w in free.availability().iter().rev() {
+        let end = w.end.min(due);
+        let start = w.start.max(release);
+        if start < end {
+            let width = span(start, end).min(i128::from(Minute::MAX)) as Minute;
+            if reserve <= width {
+                return Some(end - reserve);
+            }
+            reserve -= width;
+        }
+    }
+    None
+}
+
 fn propagate_right_shift(
     engine: &Engine<'_>,
     mut layout: Layout,

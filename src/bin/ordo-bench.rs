@@ -10,6 +10,7 @@ use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
+    study_adaptive_ablation, study_execution,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant};
 
 const BUDGET_MS: u64 = 400;
 const ITERATION_CAP: usize = 10_000;
+const ORIGINAL_UTILIZATIONS: [u32; 6] = [42, 50, 58, 63, 69, 74];
+const HELD_OUT_WORKLOADS: [(u64, u32); 4] = [(2047, 46), (3253, 56), (4787, 66), (6131, 76)];
 
 fn score(objective: &ObjectiveVector, weights: &ObjectiveWeights) -> String {
     format!(
@@ -415,7 +418,6 @@ fn run_profile_sweep(workloads: &[(&str, Problem)]) -> Result<(), String> {
 
 fn run_generalization() -> Result<(), String> {
     let replay_config = ExecutionSimConfig::default();
-    let utilizations = [42, 50, 58, 63, 69, 74];
     let mut policies = [
         ("RightShiftOnly", Vec::new()),
         ("BufferedRightShift", Vec::new()),
@@ -433,7 +435,7 @@ fn run_generalization() -> Result<(), String> {
         "| Seed | Target utilization | Calibrated score: EDF → Ordo | Ordo tardy tasks | Ordo minimum slack (min) | Ordo pathological split episodes |"
     );
     println!("|---:|---:|---|---:|---:|---:|");
-    for (&seed, percent) in replay_config.seeds.iter().zip(utilizations) {
+    for (&seed, percent) in replay_config.seeds.iter().zip(ORIGINAL_UTILIZATIONS) {
         let utilization = f64::from(percent) / 100.0;
         let problem = generate_unseen_workload(seed, 10, utilization);
         let config = SolverConfig::for_problem(&problem);
@@ -541,9 +543,134 @@ fn print_execution_summary(policy: &str, outcomes: &[ExecutionOutcome], online: 
     );
 }
 
+fn run_ablation() -> Result<(), String> {
+    let config = ExecutionSimConfig::default();
+    let original = || config.seeds.iter().copied().zip(ORIGINAL_UTILIZATIONS);
+    let mut counterfactuals = [
+        ("Legacy online", Vec::new()),
+        ("No duration error", Vec::new()),
+        ("No missed sessions", Vec::new()),
+        ("No interruptions or urgent arrivals", Vec::new()),
+        ("No deadline tightening", Vec::new()),
+        ("No disruptions", Vec::new()),
+        ("Full hindsight", Vec::new()),
+        ("Matched-capacity hindsight", Vec::new()),
+    ];
+    let mut full_misses = 0;
+    let mut matched_misses = 0;
+    println!(
+        "### {}-day execution fairness and counterfactuals\n",
+        config.days
+    );
+    for (seed, percent) in original() {
+        let study = study_execution(seed, f64::from(percent) / 100.0, &config);
+        full_misses += study.full_hindsight.unavoidable_misses;
+        matched_misses += study.matched_capacity_hindsight.unavoidable_misses;
+        for ((_, outcomes), outcome) in counterfactuals.iter_mut().zip([
+            study.baseline,
+            study.no_duration_error,
+            study.no_session_skips,
+            study.no_interruptions_or_arrivals,
+            study.no_deadline_tightening,
+            study.no_disruptions,
+            study
+                .full_hindsight
+                .hindsight
+                .ok_or_else(|| format!("seed {seed}: no feasible full hindsight schedule found"))?,
+            study.matched_capacity_hindsight.hindsight.ok_or_else(|| {
+                format!("seed {seed}: no feasible matched-capacity hindsight schedule found")
+            })?,
+        ]) {
+            outcomes.push(outcome);
+        }
+    }
+    let original_deadlines = counterfactuals[3]
+        .1
+        .iter()
+        .map(|o| o.deadlined_tasks)
+        .sum::<usize>();
+    println!(
+        "| Counterfactual | On time | On time (original cohort) | Weighted tardiness | Skipped min | Dependency-blocked min |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|");
+    for (label, outcomes) in &counterfactuals {
+        println!(
+            "| {label} | {}/{} | {}/{original_deadlines} | {:.0} | {} | {} |",
+            outcomes.iter().map(|o| o.on_time_tasks).sum::<usize>(),
+            outcomes.iter().map(|o| o.deadlined_tasks).sum::<usize>(),
+            outcomes
+                .iter()
+                .map(|o| o.on_time_known_tasks)
+                .sum::<usize>(),
+            outcomes
+                .iter()
+                .map(|o| o.cumulative_weighted_tardiness)
+                .sum::<f64>(),
+            outcomes
+                .iter()
+                .map(|o| o.missed_session_minutes)
+                .sum::<i64>(),
+            outcomes
+                .iter()
+                .map(|o| o.dependency_blocked_minutes)
+                .sum::<i64>(),
+        );
+    }
+    println!(
+        "\nHiGHS certified at least {full_misses} unavoidable misses under full hindsight and {matched_misses} under matched capacity. Matched capacity blocks the legacy replay's skipped intervals; both hindsight schedules know future events."
+    );
+
+    for (cohort, seeds) in [
+        ("Original", original().collect::<Vec<_>>()),
+        ("Held out", HELD_OUT_WORKLOADS.to_vec()),
+    ] {
+        println!("\n### {cohort}: controlled adaptive ablation\n");
+        let mut policies: Vec<(&str, Vec<ExecutionOutcome>)> = Vec::new();
+        for (seed, percent) in seeds {
+            for (label, outcome) in
+                study_adaptive_ablation(seed, f64::from(percent) / 100.0, &config)
+            {
+                if let Some((_, outcomes)) = policies.iter_mut().find(|(name, _)| *name == label) {
+                    outcomes.push(outcome);
+                } else {
+                    policies.push((label, vec![outcome]));
+                }
+            }
+        }
+        println!(
+            "| Adaptive variant | On time | Weighted tardiness | Pathological split episodes | Mean daily workload CV | Longest continuous work (min) |"
+        );
+        println!("|---|---:|---:|---:|---:|---:|");
+        for (label, outcomes) in policies {
+            println!(
+                "| {label} | {}/{} | {:.0} | {} | {:.3} | {} |",
+                outcomes.iter().map(|o| o.on_time_tasks).sum::<usize>(),
+                outcomes.iter().map(|o| o.deadlined_tasks).sum::<usize>(),
+                outcomes
+                    .iter()
+                    .map(|o| o.cumulative_weighted_tardiness)
+                    .sum::<f64>(),
+                outcomes
+                    .iter()
+                    .map(|o| o.pathological_short_splits)
+                    .sum::<usize>(),
+                outcomes.iter().map(|o| o.daily_workload_cv).sum::<f64>() / outcomes.len() as f64,
+                outcomes
+                    .iter()
+                    .map(|o| o.longest_continuous_work)
+                    .max()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let result = if arguments.iter().any(|arg| arg == "--generalization") {
+    let result = if arguments.iter().any(|arg| arg == "--ablation") {
+        run_ablation()
+    } else if arguments.iter().any(|arg| arg == "--generalization") {
         run_generalization()
     } else if arguments.iter().any(|arg| arg == "--inspect-schedules") {
         run_structure(true)

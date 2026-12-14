@@ -10,7 +10,8 @@ use ordo::propagate::Conflict;
 use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
-    ExecutionSimConfig, generate_unseen_workload, simulate_long_running, solve_clairvoyant,
+    ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
+    solve_clairvoyant, study_adaptive_ablation, study_execution,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
@@ -141,6 +142,128 @@ fn unseen_execution_replays_compare_realized_tardiness() {
         totals[1] += b.cumulative_weighted_tardiness;
     }
     assert!(totals[0] < totals[1], "{totals:?}");
+}
+
+#[test]
+#[ignore = "runs paired 12-day release benchmarks"]
+fn execution_counterfactual_study() {
+    let config = ExecutionSimConfig::default();
+    eprintln!(
+        "seed,policy,on_time,deadlines,known_on_time,tardiness,splits,cv,longest,skipped_minutes,dependency_blocked_minutes,instability"
+    );
+    let row = |seed, label, x: &ExecutionOutcome| {
+        assert!(x.history_preserved);
+        eprintln!(
+            "{seed},{label},{},{},{},{:.0},{},{:.6},{},{},{},{:.0}",
+            x.on_time_tasks,
+            x.deadlined_tasks,
+            x.on_time_known_tasks,
+            x.cumulative_weighted_tardiness,
+            x.pathological_short_splits,
+            x.daily_workload_cv,
+            x.longest_continuous_work,
+            x.missed_session_minutes,
+            x.dependency_blocked_minutes,
+            x.cumulative_stability_cost
+        );
+    };
+    for (&seed, utilization) in config
+        .seeds
+        .iter()
+        .zip([0.42, 0.50, 0.58, 0.63, 0.69, 0.74])
+    {
+        let study = study_execution(seed, utilization, &config);
+        for (label, outcome) in [
+            ("base", &study.baseline),
+            ("no_duration_error", &study.no_duration_error),
+            ("no_session_skips", &study.no_session_skips),
+            (
+                "no_interruptions_or_arrivals",
+                &study.no_interruptions_or_arrivals,
+            ),
+            ("no_deadline_tightening", &study.no_deadline_tightening),
+            ("no_disruptions", &study.no_disruptions),
+        ] {
+            row(seed, label, outcome);
+        }
+        for (label, bound) in [
+            ("full_hindsight", &study.full_hindsight),
+            (
+                "matched_capacity_hindsight",
+                &study.matched_capacity_hindsight,
+            ),
+        ] {
+            row(seed, label, bound.hindsight.as_ref().unwrap());
+            eprintln!("bound,{seed},{label},{}", bound.unavoidable_misses);
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs paired 12-day release benchmarks"]
+fn adaptive_ablation_study() {
+    let config = ExecutionSimConfig::default();
+    eprintln!("cohort,seed,policy,on_time,deadlines,tardiness,splits,cv,longest,instability");
+    for (cohort, workload) in [
+        (
+            "development",
+            vec![
+                (101, 0.42),
+                (307, 0.50),
+                (509, 0.58),
+                (701, 0.63),
+                (907, 0.69),
+                (1103, 0.74),
+            ],
+        ),
+        (
+            "held_out",
+            vec![(2047, 0.46), (3253, 0.56), (4787, 0.66), (6131, 0.76)],
+        ),
+    ] {
+        for (seed, utilization) in workload {
+            for (label, x) in study_adaptive_ablation(seed, utilization, &config) {
+                assert!(x.history_preserved);
+                eprintln!(
+                    "{cohort},{seed},{label},{},{},{:.0},{},{:.6},{},{:.0}",
+                    x.on_time_tasks,
+                    x.deadlined_tasks,
+                    x.cumulative_weighted_tardiness,
+                    x.pathological_short_splits,
+                    x.daily_workload_cv,
+                    x.longest_continuous_work,
+                    x.cumulative_stability_cost
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn execution_audit_keeps_the_original_task_cohort_and_matches_lost_capacity() {
+    let config = ExecutionSimConfig {
+        days: 1,
+        interruption_prob: 1.0,
+        missed_session_prob: 1.0,
+        ..ExecutionSimConfig::default()
+    };
+    let study = study_execution(101, 0.65, &config);
+    assert_eq!(study.no_session_skips.missed_session_minutes, 0);
+    assert_eq!(
+        study.baseline.deadlined_tasks,
+        study.no_duration_error.deadlined_tasks
+    );
+    assert_eq!(
+        study.baseline.deadlined_tasks,
+        study.no_interruptions_or_arrivals.deadlined_tasks + 1
+    );
+    assert!(
+        study.matched_capacity_hindsight.unavoidable_misses
+            >= study.full_hindsight.unavoidable_misses
+    );
+    let empty = study_execution(101, 0.0, &ExecutionSimConfig { days: 0, ..config });
+    assert_eq!(empty.baseline.on_time_tasks, 0);
+    assert_eq!(empty.matched_capacity_hindsight.deadlined_tasks, 0);
 }
 
 #[test]

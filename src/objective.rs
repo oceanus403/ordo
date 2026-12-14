@@ -3,7 +3,9 @@ use crate::model::{
     Task,
 };
 use crate::propagate::propagate;
-use crate::uncertainty::{Plan, ProactiveConfig, deadline_risks, deadline_weight, span};
+use crate::uncertainty::{
+    Plan, ProactiveConfig, deadline_risks, deadline_weight, recommended_buffer, span,
+};
 use std::collections::{BTreeMap, HashSet};
 
 const DAY: Minute = 1440;
@@ -391,6 +393,19 @@ pub(crate) fn risk_weight(task: &Task) -> f64 {
     } else {
         declared
     }
+}
+
+pub(crate) fn recovery_reserve(task: &Task, profile: HumanExecutionProfile) -> Minute {
+    let fraction =
+        task.remaining_duration() as f64 / task.duration.expected_minutes().max(1) as f64;
+    let buffer = recommended_buffer(
+        &[task.duration],
+        ProactiveConfig::default().confidence_level,
+    );
+    if buffer == 0 || fraction == 0.0 {
+        return 0;
+    }
+    (fraction * buffer as f64 + profile.recovery() * cognitive_load(task)).ceil() as Minute
 }
 
 pub(crate) fn attention_switch(
