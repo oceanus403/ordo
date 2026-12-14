@@ -340,7 +340,12 @@ pub(crate) fn forecast_timeline(
     for (i, (end, wall, progress)) in work_progress {
         let task = &problem.tasks[i];
         let due = task.deadline.unwrap().time;
-        let extra = (task.remaining_duration() as f64 - progress).max(0.0) / (progress / wall);
+        let effort = problem
+            .reserved_effort
+            .get(&task.id)
+            .copied()
+            .unwrap_or_else(|| task.remaining_duration());
+        let extra = (effort as f64 - progress).max(0.0) / (progress / wall);
         let margin = span(due, end) as f64;
         result.expected_lateness += ((margin + extra).max(0.0) - margin.max(0.0))
             * (if task.priority.is_finite() {

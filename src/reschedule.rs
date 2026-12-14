@@ -114,7 +114,8 @@ impl BiasTracker {
         let mut problem = problem.clone();
         if matches!(policy, ReschedulePolicy::Adaptive { .. }) {
             for task in &mut problem.tasks {
-                if task.progress_done == 0
+                if !problem.reserved_effort.contains_key(&task.id)
+                    && task.progress_done == 0
                     && task.fixed_start.is_none()
                     && !task.locked
                     && baseline
@@ -160,6 +161,22 @@ pub(crate) fn unfinished_duration(total: DurationDist, done: Minute) -> Duration
         }
     } else {
         DurationDist::Deterministic(extension)
+    }
+}
+
+pub(crate) fn reserve_wall_minutes(effort: DurationDist, rate: f64) -> DurationDist {
+    let wall = |minutes: Minute| (minutes as f64 / rate).ceil() as Minute;
+    match effort {
+        DurationDist::Deterministic(minutes) => DurationDist::Deterministic(wall(minutes)),
+        DurationDist::Pert {
+            optimistic,
+            likely,
+            pessimistic,
+        } => DurationDist::Pert {
+            optimistic: wall(optimistic),
+            likely: wall(likely),
+            pessimistic: wall(pessimistic),
+        },
     }
 }
 
@@ -717,6 +734,7 @@ mod tests {
             execution_profile: Default::default(),
             holistic: None,
             initial_physiology: None,
+            reserved_effort: Default::default(),
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 40 }], vec![]),
         }
     }

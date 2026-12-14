@@ -73,6 +73,7 @@ fn blank(horizon_end: Minute, calendar: Calendar) -> Problem {
         execution_profile: Default::default(),
         holistic: None,
         initial_physiology: None,
+        reserved_effort: Default::default(),
     }
 }
 

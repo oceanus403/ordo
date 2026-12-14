@@ -878,6 +878,7 @@ mod tests {
             execution_profile: Default::default(),
             holistic: None,
             initial_physiology: None,
+            reserved_effort: Default::default(),
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }
@@ -915,6 +916,10 @@ mod tests {
         let tired = evaluate(&problem, &schedule, None);
         assert!(tired.weighted_tardiness > rested.weighted_tardiness);
         assert_eq!(tired.hard_violations, 0.0);
+        problem.reserved_effort.insert(problem.tasks[0].id, 45);
+        let with_reservation = evaluate(&problem, &schedule, None);
+        assert_eq!(with_reservation.weighted_tardiness, 0.0);
+        assert_eq!(with_reservation.productivity_loss, tired.productivity_loss);
     }
 
     #[test]

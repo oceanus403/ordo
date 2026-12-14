@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::objective::cognitive_load;
 use crate::physiology::{PhysiologicalState, effective_progress_rate};
-use crate::reschedule::unfinished_duration;
+use crate::reschedule::{BiasTracker, reserve_wall_minutes, unfinished_duration};
 use crate::solver::{SolverConfig, solve};
 use crate::uncertainty::{DurationSampling, deadline_weight, sample_duration};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
@@ -201,6 +201,7 @@ impl Workload {
 
 struct Execution {
     state: PhysiologicalState,
+    effort_bias: BiasTracker,
     progress_done: Vec<f64>,
     completed: Vec<Option<Minute>>,
     chunks: Vec<Vec<ScheduledChunk>>,
@@ -215,6 +216,7 @@ impl Execution {
     fn new(size: usize) -> Self {
         Self {
             state: PhysiologicalState::default(),
+            effort_bias: BiasTracker::default(),
             progress_done: vec![0.0; size],
             completed: vec![None; size],
             chunks: vec![Vec::new(); size],
@@ -237,6 +239,7 @@ impl Execution {
         plan.horizon_end = ((now.div_euclid(DAY) + 2) * DAY).min(END);
         plan.initial_physiology =
             (mode != ClosedLoopMode::OpenLoopDeadlineFirst).then_some(self.state);
+        let profile = plan.holistic.unwrap();
         plan.tasks.retain_mut(|task| {
             let id = task.id.0;
             if task.release >= plan.horizon_end || self.completed[id].is_some() {
@@ -252,11 +255,38 @@ impl Execution {
                 return false;
             }
             let done = self.progress_done[id].floor() as Minute;
+            let mut effort = task.duration;
+            if plan.initial_physiology.is_some() {
+                effort = self.effort_bias.adjust(effort);
+            }
             if done > 0 {
-                task.duration = unfinished_duration(task.duration, done);
-                if let SplitPolicy::Preemptible { min_chunk, .. } = &mut task.split {
-                    *min_chunk = (*min_chunk).min(task.duration.expected_minutes().max(1));
+                effort = unfinished_duration(effort, done);
+            }
+            task.duration = if let Some(mut state) = plan.initial_physiology {
+                let minutes = effort.expected_minutes();
+                let start = task.release.max(now);
+                let latest_start = task
+                    .deadline
+                    .map_or(start, |due| due.time.saturating_sub(minutes).max(start));
+                let at = start.midpoint(latest_start);
+                state.idle(plan.execution_profile, (at - now) as f64);
+                if at.div_euclid(DAY) != now.div_euclid(DAY) {
+                    state.minutes_since_meal = 0.0;
                 }
+                let session = match task.split {
+                    SplitPolicy::NonPreemptible => minutes,
+                    SplitPolicy::Preemptible { max_chunk, .. } => minutes.min(max_chunk),
+                };
+                let productivity =
+                    state.perform(profile, plan.execution_profile, task, at, session as f64);
+                let rate = effective_progress_rate(productivity, cognitive_load(task));
+                plan.reserved_effort.insert(task.id, minutes);
+                reserve_wall_minutes(effort, rate)
+            } else {
+                effort
+            };
+            if let SplitPolicy::Preemptible { min_chunk, .. } = &mut task.split {
+                *min_chunk = (*min_chunk).min(task.duration.expected_minutes().max(1));
             }
             true
         });
@@ -338,6 +368,10 @@ impl Execution {
                         self.continuous_work += 1;
                         if self.progress_done[id] >= workload.effort[id] {
                             self.completed[id] = Some(t + 1);
+                            self.effort_bias.observe(
+                                task.duration.expected_minutes(),
+                                self.progress_done[id].floor() as Minute,
+                            );
                         }
                     }
                     t += 1;
@@ -446,4 +480,51 @@ pub fn simulate_closed_loop_holistic(seed: u64, mode: ClosedLoopMode) -> ClosedL
         execution.charge_missed_nights(&workload.world, now, until);
     }
     execution.summarize(&workload.world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_loop_reserves_wall_time_from_observed_effort_and_state() {
+        let workload = Workload::new(136431);
+        let task = workload
+            .world
+            .tasks
+            .iter()
+            .find(|task| task.kind == ActivityKind::Task)
+            .unwrap();
+        let mut execution = Execution::new(workload.world.tasks.len());
+        execution.state.sleep_debt_min = 420.0;
+        let expected = task.duration.expected_minutes();
+        let lookup = |plan: &Problem| {
+            plan.tasks
+                .iter()
+                .find(|other| other.id == task.id)
+                .unwrap()
+                .duration
+                .expected_minutes()
+        };
+        let (open, _) = execution.plan(&workload, ClosedLoopMode::OpenLoopDeadlineFirst, 0);
+        let (closed, _) = execution.plan(&workload, ClosedLoopMode::ClosedLoopBalanced, 0);
+        assert!(open.reserved_effort.is_empty());
+        assert_eq!(lookup(&open), expected);
+        assert_eq!(closed.reserved_effort[&task.id], expected);
+        assert!(lookup(&closed) > expected);
+
+        for _ in 0..12 {
+            execution.effort_bias.observe(60, 75);
+        }
+        let (biased, _) = execution.plan(&workload, ClosedLoopMode::ClosedLoopBalanced, 0);
+        assert!(biased.reserved_effort[&task.id] > expected);
+        assert!(lookup(&biased) > lookup(&closed));
+        execution.progress_done[task.id.0] = expected as f64;
+        let (partial, _) = execution.plan(&workload, ClosedLoopMode::ClosedLoopBalanced, 0);
+        assert!((1..expected).contains(&partial.reserved_effort[&task.id]));
+        execution.completed[task.id.0] = Some(0);
+        let (complete, _) = execution.plan(&workload, ClosedLoopMode::ClosedLoopBalanced, 0);
+        assert!(complete.tasks.iter().all(|other| other.id != task.id));
+        assert!(!complete.reserved_effort.contains_key(&task.id));
+    }
 }

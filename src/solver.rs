@@ -483,6 +483,20 @@ impl<'a> Engine<'a> {
                 }
             }
             if let Some(p) = self.problem.holistic {
+                if matches!(task.kind, ActivityKind::Meal | ActivityKind::Sleep) {
+                    let gap = i128::from(p.max_meal_gap_min.max(1));
+                    for (other, placement) in self.problem.tasks.iter().zip(layout) {
+                        if matches!(other.kind, ActivityKind::Meal | ActivityKind::Sleep)
+                            && let Some(placement) = placement
+                        {
+                            let (start, end) = times(placement);
+                            starts.extend([
+                                i128::from(end) + gap,
+                                i128::from(start) - gap - i128::from(dur),
+                            ]);
+                        }
+                    }
+                }
                 if task.kind == ActivityKind::Sleep {
                     each_day(b.es, b.ls.saturating_add(1), |day, _, _| {
                         for at in [p.bedtime_window.0, p.bedtime_midpoint(), p.bedtime_window.1] {
@@ -1903,6 +1917,60 @@ fn diversified(primary: ObjectiveWeights, iteration: usize) -> ObjectiveWeights 
     weights
 }
 
+fn align_daily_needs(
+    engine: &Engine<'_>,
+    best: &mut Candidate,
+    eligible: &[usize],
+    weights: &ObjectiveWeights,
+    budget: &Budget,
+) {
+    if engine.problem.holistic.is_none() {
+        return;
+    }
+    let mut needs: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|&i| {
+            matches!(
+                engine.problem.tasks[i].kind,
+                ActivityKind::Sleep | ActivityKind::Meal
+            )
+        })
+        .collect();
+    needs.sort_by_key(|&i| {
+        (
+            engine.problem.tasks[i].kind != ActivityKind::Sleep,
+            engine.problem.tasks[i].release,
+        )
+    });
+    let mut layout = best.layout.clone();
+    for i in needs {
+        if budget.expired() {
+            break;
+        }
+        layout[i] = None;
+        if let Some(bounds) = engine.limits(i, &layout, None) {
+            let free = engine.free(&layout);
+            for placement in engine.options(i, &layout, &free, bounds, Rule::Greedy) {
+                if budget.expired() {
+                    break;
+                }
+                if best.layout[i].as_ref() == Some(&placement) {
+                    continue;
+                }
+                layout[i] = Some(placement);
+                let (schedule, objective) = engine.score(&layout);
+                if objective.scalarize(weights) < best.scalar(weights) {
+                    best.layout[i] = layout[i].clone();
+                    best.schedule = schedule;
+                    best.objective = objective;
+                }
+            }
+        }
+        layout[i] = best.layout[i].clone();
+    }
+}
+
 #[derive(Clone)]
 struct Candidate {
     layout: Layout,
@@ -2069,6 +2137,7 @@ pub(crate) fn solve_with_warm_start(
     if config.enable_exact_refinement {
         refine_milp(&search, &mut best, &mut archive, &mut stats);
     }
+    align_daily_needs(&engine, &mut best, &eligible, primary, &budget);
     if !best.objective.is_feasible() {
         return Err(no_schedule(problem, &best.layout));
     }
@@ -2744,6 +2813,7 @@ mod tests {
             execution_profile: Default::default(),
             holistic: None,
             initial_physiology: None,
+            reserved_effort: Default::default(),
             calendar: Calendar::new(
                 vec![TimeWindow {
                     start: horizon_start,

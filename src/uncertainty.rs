@@ -878,6 +878,7 @@ mod tests {
             execution_profile: Default::default(),
             holistic: None,
             initial_physiology: None,
+            reserved_effort: Default::default(),
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }

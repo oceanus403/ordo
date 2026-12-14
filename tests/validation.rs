@@ -96,6 +96,11 @@ fn holistic_weeks_protect_daily_needs_under_normal_and_overloaded_work() {
         } else {
             assert_eq!(report.work_deferred, 0, "{report:?}");
             assert_eq!((report.work_on_time, report.work_deadlines), (8, 8));
+            assert_eq!(
+                (report.bedtimes_in_window, report.bedtimes_observed),
+                (6, 6)
+            );
+            assert!(report.max_waking_meal_gap_min <= 360, "{report:?}");
         }
     }
 }

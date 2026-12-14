@@ -983,6 +983,9 @@ pub struct Problem {
     pub holistic: Option<HolisticProfile>,
     /// Observed physiological state at the start of the planning horizon.
     pub initial_physiology: Option<crate::physiology::PhysiologicalState>,
+    /// Remaining baseline-effort minutes for tasks whose duration has already
+    /// been converted into a wall-clock reservation for this planning horizon.
+    pub reserved_effort: std::collections::BTreeMap<TaskId, Minute>,
 }
 
 impl Problem {

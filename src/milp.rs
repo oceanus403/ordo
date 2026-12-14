@@ -156,6 +156,7 @@ fn solve_model(
                 execution_profile: problem.execution_profile,
                 holistic: None,
                 initial_physiology: None,
+                reserved_effort: Default::default(),
             };
             if !evaluate(
                 &isolated,
@@ -501,6 +502,7 @@ mod tests {
             execution_profile: Default::default(),
             holistic: None,
             initial_physiology: None,
+            reserved_effort: Default::default(),
         }
     }
 

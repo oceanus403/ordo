@@ -65,7 +65,11 @@ Personalize the profile with `sleep_debt_sensitivity`, `circadian_rigidity`, and
 
 Set `Task::duration_bounds = Some((min_minutes, max_minutes))` to make an activity elastic. Ordo can, for example, extend sleep from a 420-minute minimum to 540 minutes to repay debt, or adjust recovery or leisure to fit around fixed commitments. Local search changes timing and duration together and evaluates each move against the coupled objective. Bounds are hard; exact durations remain the default, and the standalone HiGHS backend does not optimize elastic activities. Holistic scheduling is off by default. The physiological coefficients and productivity scores are planning approximations, not clinical predictions or medical advice.
 
+The holistic search also tries starts that put sleep or a meal one preferred maximum waking meal gap before or after a neighboring meal or sleep block. After the main search, a budgeted relocation pass revisits movable sleep and meals, trying preferred bedtime and meal-gap boundaries while holding the other activities fixed. It keeps a move only if it improves the full objective, which still prioritizes hard feasibility and protects work deadlines.
+
 For closed-loop planning, `PhysiologicalState` carries sleep debt, circadian shift, waking minutes since the last meal, and acute fatigue. `evaluate_physiology_from(problem, schedule, initial)` forecasts from the supplied state at the start of the horizon and returns the resulting summary and end state. Set `Problem::initial_physiology` to the state updated from actual execution before replanning; `None` starts the forecast from rest. `effective_progress_rate(productivity, cognitive_load)` converts wall-clock minutes to effective task minutes: lower productivity slows high-load work more than low-load work. The planner uses this forecast to score expected soft-deadline delays, while the simulator uses realized progress to decide when work actually completes.
+
+The longitudinal simulator's closed-loop policies also reserve capacity before scheduling. At completion, [`BiasTracker`](src/reschedule.rs) updates its exponential moving average using realized **effective effort** divided by the original nominal effort, not elapsed wall-clock time. At the next replan, the policy adjusts the effort estimate with that learned bias, subtracts observed progress, and reserves `ceil(bias-adjusted remaining effort / expected progress rate)` wall-clock minutes for each duration estimate. The rate is estimated from live physiology and the likely execution window. `Problem::reserved_effort` keeps the remaining baseline-effort estimate separate from the booked wall time. The lateness forecast compares expected progress during that booking against effort, not against the inflated reservation, so it does not charge physiological slowdown twice. Open Loop uses neither live-state nor learned-bias reservations.
 
 ## Run
 
@@ -284,15 +288,15 @@ EDF and Ordo use the same hard constraints and protection tiers within each scen
 | Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total | Mean expected productivity | Max / final sleep debt (min) | Max circadian shift (min) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Professional | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 390 | 0 | 60.0 | 120 | 8/8 | 0/11 | 98.4% | 0 / 0 | 136 |
-| Professional | Ordo | 8.0 / 8.0 | 7/7 | 5/6 | 21/21 | 0 | 435 | 0 | 60.0 | 110 | 8/8 | 0/11 | 98.4% | 0 / 0 | 39 |
+| Professional | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 8/8 | 0/11 | 98.0% | 0 / 0 | 14 |
 | Overloaded | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 360 | 0 | 60.0 | 120 | 12/19 | 5/22 | 94.4% | 0 / 0 | 136 |
-| Overloaded | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 12/19 | 5/22 | 95.4% | 0 / 0 | 12 |
+| Overloaded | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 12/19 | 5/22 | 95.6% | 0 / 0 | 16 |
 | Disrupted/Irregular | EDF | 7.0 / 7.0 | 7/7 | 0/6 | 21/21 | 0 | 465 | 0 | 45.0 | 120 | 12/19 | 5/22 | 77.4% | 420 / 420 | 73 |
 | Disrupted/Irregular | Ordo | 7.0 / 8.1 | 7/7 | 3/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 11/19 | 5/22 | 91.7% | 180 / 0 | 73 |
 | Night-Owl | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 300 | 0 | 60.0 | 120 | 8/8 | 0/11 | 99.6% | 0 / 0 | 136 |
-| Night-Owl | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 115 | 8/8 | 0/11 | 99.1% | 0 / 0 | 37 |
+| Night-Owl | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 115 | 8/8 | 0/11 | 99.6% | 0 / 0 | 37 |
 
-Both solvers protected all seven nights and 21 essential meals in every fixture. Ordo meets all eight work deadlines in the Professional and Night-Owl weeks, with more bedtimes in window and shorter uninterrupted work than EDF. It still finishes one fewer item on time in the disrupted week, though it repays all 180 minutes of its peak sleep debt and yields 91.7% modeled productivity versus EDF's 77.4%. The longest waking meal gap is worse than EDF's in the Professional and Night-Owl weeks. Meal cadence and wind-down remain soft preferences, not guarantees.
+Both solvers protected all seven nights and 21 essential meals in every fixture. Ordo meets all eight work deadlines and all six observed bedtimes in the Professional and Night-Owl weeks, with shorter uninterrupted work than EDF. The longest waking meal gap is 360 minutes in all four Ordo schedules: shorter than EDF's in Professional and Disrupted/Irregular, but longer in Night-Owl. Ordo still finishes one fewer item on time in the disrupted week, though it repays all 180 minutes of its peak sleep debt and yields 91.7% modeled productivity versus EDF's 77.4%. Meal cadence and wind-down remain soft preferences, not guarantees.
 
 ### Four-seed, 14-day closed-loop Pareto trade-offs
 
@@ -306,8 +310,8 @@ Counts and weighted tardiness are pooled; unfinished tasks accrue tardiness thro
 
 | Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OpenLoopDeadlineFirst | 105/306 | 526893 | 290 | 73.14% | 720 / 720 | 35.83 | 46.45 | 0 | 120 |
-| ClosedLoopBalanced | 122/306 | 417159 | 293 | 82.50% | 345 / 285 | 35.74 | 48.62 | 0 | 120 |
-| ClosedLoopRecoveryFirst | 118/306 | 409710 | 292 | 90.34% | 150 / 45 | 33.05 | 49.98 | 0 | 120 |
+| OpenLoopDeadlineFirst | 110/306 | 499711 | 291 | 77.45% | 435 / 435 | 11.91 | 47.55 | 0 | 120 |
+| ClosedLoopBalanced | 156/306 | 234725 | 302 | 90.70% | 135 / 45 | 34.15 | 50.38 | 0 | 120 |
+| ClosedLoopRecoveryFirst | 149/306 | 249202 | 302 | 90.72% | 135 / 45 | 34.15 | 49.46 | 0 | 120 |
 
-Balanced met the most deadlines and completed the most work; Recovery First had the least weighted tardiness and debt, and the highest modeled productivity. Even the best policy met only 122 of 306 deadlines (39.9%). A capacity bound using the sampled effort and the 120-minute work / 15-minute recovery limits alone rules out at least 18 on-time completions; it does not account for the entire shortfall. These are trade-offs among three tested policies on simulated execution, not a proof of global Pareto optimality or evidence of clinical benefit.
+Balanced met the most deadlines and had the lowest weighted tardiness. Both closed-loop policies completed 302 tasks and had the same mean peak and final sleep debt; Recovery First had marginally higher modeled productivity, while Deadline First had the lowest maximum circadian shift. Even the best policy met only 156 of 306 deadlines (51.0%). A capacity bound using the sampled effort and the 120-minute work / 15-minute recovery limits alone rules out at least 18 on-time completions; it does not account for the entire shortfall. These are trade-offs among three tested policies on simulated execution, not a proof of global Pareto optimality or evidence of clinical benefit.
