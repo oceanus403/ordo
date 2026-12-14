@@ -103,6 +103,28 @@ pub struct Task {
     pub fixed_start: Option<Minute>,
     pub study_plan: Option<StudyPlanId>,
     pub locked: bool,
+    pub kind: ActivityKind,
+    pub protection: ProtectionTier,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityKind {
+    #[default]
+    Task,
+    Sleep,
+    Meal,
+    Recovery,
+    Routine,
+    Discretionary,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProtectionTier {
+    Essential,
+    Committed,
+    #[default]
+    Flexible,
+    Discretionary,
 }
 
 impl Task {
@@ -257,6 +279,8 @@ impl StudyPlan {
                 fixed_start: None,
                 study_plan: Some(self.id),
                 locked: false,
+                kind: ActivityKind::Task,
+                protection: ProtectionTier::Flexible,
             });
         }
         (tasks, dependencies)
@@ -335,6 +359,22 @@ impl Calendar {
             calendar.block_window(window);
         }
         calendar
+    }
+
+    pub fn full_24h_with_circadian(
+        days: usize,
+        profile: &HolisticProfile,
+        blocked: &[TimeWindow],
+    ) -> Self {
+        let energy: Vec<_> = (0..DAY)
+            .step_by(30)
+            .map(|start| EnergySlot {
+                start,
+                end: start + 30,
+                focus: profile.circadian_alertness(start + 15),
+            })
+            .collect();
+        Self::from_daily_hours(days, 0, DAY, blocked, &energy)
     }
 
     pub fn availability(&self) -> &[TimeWindow] {
@@ -742,6 +782,134 @@ fn positive_or(value: f64, fallback: f64) -> f64 {
     }
 }
 
+/// Planning preferences, not a clinical sleep or nutrition model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HolisticProfile {
+    pub min_sleep_min: Minute,
+    pub target_sleep_min: Minute,
+    /// Local bedtime window, inclusive; a reversed pair wraps past midnight.
+    pub bedtime_window: (Minute, Minute),
+    pub chronotype_peak_min: Minute,
+    pub pre_sleep_wind_down_min: Minute,
+    pub max_meal_gap_min: Minute,
+    pub min_daily_discretionary_min: Minute,
+}
+
+impl Default for HolisticProfile {
+    fn default() -> Self {
+        Self {
+            min_sleep_min: 420,
+            target_sleep_min: 480,
+            bedtime_window: (22 * 60, 23 * 60 + 30),
+            chronotype_peak_min: 630,
+            pre_sleep_wind_down_min: 60,
+            max_meal_gap_min: 360,
+            min_daily_discretionary_min: 60,
+        }
+    }
+}
+
+impl HolisticProfile {
+    /// Smooth 24-hour alertness proxy: diurnal harmonic with a post-peak dip.
+    pub fn circadian_alertness(&self, minute_of_day: Minute) -> f64 {
+        let delta = minute_of_day.rem_euclid(DAY) - self.chronotype_peak_min.rem_euclid(DAY);
+        let phase = delta as f64 * std::f64::consts::TAU / DAY as f64;
+        let dip_phase = phase - std::f64::consts::TAU * 240.0 / DAY as f64;
+        (0.65 + 0.35 * phase.cos() - 0.13 * ((dip_phase.cos() - 1.0) * 12.0).exp()).clamp(0.25, 1.0)
+    }
+
+    pub(crate) fn bedtime_distance(&self, minute: Minute) -> Minute {
+        let (start, end) = self.bedtime_window;
+        let start = start.rem_euclid(DAY);
+        let end = (end.rem_euclid(DAY) - start).rem_euclid(DAY);
+        let offset = (minute.rem_euclid(DAY) - start).rem_euclid(DAY);
+        if offset <= end {
+            0
+        } else {
+            (offset - end).min(DAY - offset)
+        }
+    }
+
+    /// Materialize one night ending per calendar day, three meals, recovery,
+    /// and leisure. The first night can only use time inside the horizon.
+    pub fn materialize_daily_needs(&self, days: usize, next_task_id: &mut usize) -> Vec<Task> {
+        let mut tasks = Vec::new();
+        let target = self.target_sleep_min.max(self.min_sleep_min).max(1);
+        let (bed, latest_bed) = self.bedtime_window;
+        let bed = bed.rem_euclid(DAY);
+        let bed = if bed >= DAY / 2 { bed - DAY } else { bed };
+        let latest_bed = bed + (latest_bed.rem_euclid(DAY) - bed).rem_euclid(DAY);
+        for day in 0..days {
+            let Some(base) = Minute::try_from(day)
+                .ok()
+                .and_then(|d| d.checked_mul(DAY))
+                .filter(|&base| base <= Minute::MAX - DAY)
+            else {
+                break;
+            };
+            let mut add = |name: &str, kind, protection, duration, from: Minute, to: Minute| {
+                tasks.push(Task {
+                    id: TaskId(*next_task_id),
+                    name: name.into(),
+                    project: None,
+                    context: ContextTag(0),
+                    duration: DurationDist::Deterministic(duration),
+                    progress_done: 0,
+                    priority: 1.0,
+                    release: (base + from).max(0),
+                    deadline: Some(Deadline {
+                        time: base + to,
+                        kind: DeadlineKind::Hard,
+                        tardiness_weight: 0.0,
+                    }),
+                    split: SplitPolicy::NonPreemptible,
+                    cognitive_load: 0.0,
+                    fixed_start: None,
+                    study_plan: None,
+                    locked: false,
+                    kind,
+                    protection,
+                });
+                *next_task_id += 1;
+            };
+            use ActivityKind::{Discretionary, Meal, Recovery, Sleep};
+            use ProtectionTier::{Essential, Flexible};
+            let sleep_end = latest_bed
+                .max(0)
+                .saturating_add(target)
+                .saturating_add(120)
+                .min(DAY);
+            add(
+                "Sleep",
+                Sleep,
+                Essential,
+                target,
+                (bed - 120).max(1 - target),
+                sleep_end,
+            );
+            for (name, from, to) in [
+                ("Breakfast", 7 * 60, 10 * 60),
+                ("Lunch", 11 * 60 + 30, 14 * 60),
+                ("Dinner", 17 * 60, 20 * 60 + 30),
+            ] {
+                add(name, Meal, Essential, 30, from, to);
+            }
+            add("Recovery", Recovery, Flexible, 20, 9 * 60, 21 * 60);
+            if self.min_daily_discretionary_min > 0 {
+                add(
+                    "Discretionary time",
+                    Discretionary,
+                    ProtectionTier::Discretionary,
+                    self.min_daily_discretionary_min,
+                    8 * 60,
+                    DAY,
+                );
+            }
+        }
+        tasks
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
     pub horizon_start: Minute,
@@ -751,11 +919,70 @@ pub struct Problem {
     pub calendar: Calendar,
     pub study_plans: Vec<StudyPlan>,
     pub execution_profile: HumanExecutionProfile,
+    pub holistic: Option<HolisticProfile>,
+}
+
+impl Problem {
+    pub(crate) fn deferrable(&self, task: &Task) -> bool {
+        self.holistic.is_some()
+            && task.protection >= ProtectionTier::Flexible
+            && task.kind != ActivityKind::Sleep
+            && !task.locked
+            && task.fixed_start.is_none()
+            && (!task
+                .deadline
+                .is_some_and(|due| due.kind == DeadlineKind::Hard)
+                || matches!(
+                    task.kind,
+                    ActivityKind::Recovery | ActivityKind::Discretionary
+                ))
+            && !self
+                .dependencies
+                .iter()
+                .any(|d| d.from == task.id || d.to == task.id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holistic_daily_needs_and_calendar_include_overnight_availability() {
+        let profile = HolisticProfile::default();
+        let blocked = [TimeWindow {
+            start: 1200,
+            end: 1230,
+        }];
+        let calendar = Calendar::full_24h_with_circadian(2, &profile, &blocked);
+        assert!(calendar.is_available(1380, 1920));
+        assert!(!calendar.is_available(1200, 1230));
+        assert!(profile.circadian_alertness(630) > profile.circadian_alertness(870));
+        assert!(profile.circadian_alertness(870) > profile.circadian_alertness(1380));
+        assert_eq!(
+            profile.circadian_alertness(630 - DAY),
+            profile.circadian_alertness(630)
+        );
+        let mut next = 10;
+        assert!(profile.materialize_daily_needs(0, &mut next).is_empty());
+        let needs = profile.materialize_daily_needs(2, &mut next);
+        assert_eq!(next, 22);
+        assert_eq!(
+            needs
+                .iter()
+                .filter(
+                    |t| t.kind == ActivityKind::Meal && t.protection == ProtectionTier::Essential
+                )
+                .count(),
+            6
+        );
+        let night = needs
+            .iter()
+            .filter(|t| t.kind == ActivityKind::Sleep)
+            .nth(1)
+            .unwrap();
+        assert!(night.release < DAY && night.deadline.unwrap().time > DAY + 420);
+    }
 
     fn sample_task() -> Task {
         Task {
@@ -773,6 +1000,8 @@ mod tests {
             fixed_start: Some(60),
             study_plan: None,
             locked: true,
+            kind: ActivityKind::Task,
+            protection: ProtectionTier::Flexible,
         }
     }
 

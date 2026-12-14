@@ -1122,6 +1122,7 @@ impl<'a> Replay<'a> {
                     from <= start
                         && start < end
                         && crate::workload::exempt(&self.problem.tasks[id.0])
+                        && crate::workload::consumes_work(&self.problem.tasks[id.0])
                 })
                 .map(|&(start, end, _)| (start, end, true))
                 .collect()
@@ -1176,7 +1177,8 @@ impl<'a> Replay<'a> {
                 end = to.min(next_start).min(window.end).min(chunk_limit).max(end);
             }
             let fixed = crate::workload::exempt(task);
-            let windows = if limits.active() && !fixed {
+            let work = crate::workload::consumes_work(task);
+            let windows = if limits.active() && !fixed && work {
                 let future = fixed_plan.partition_point(|&(at, _, _)| at < end);
                 let mut workload = self.executed_work.clone();
                 workload.extend_from_slice(&fixed_plan[future..]);
@@ -1207,7 +1209,9 @@ impl<'a> Replay<'a> {
                     start: window.start,
                     end: finish,
                 });
-                self.executed_work.push((window.start, finish, fixed));
+                if work {
+                    self.executed_work.push((window.start, finish, fixed));
+                }
                 used += minutes;
             }
             self.repair_needed |= used < (end - start).min(self.actual[i] - prior);

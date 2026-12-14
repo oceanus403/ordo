@@ -1,4 +1,6 @@
-use crate::model::{Calendar, HardHumanConstraints, Minute, Problem, TimeWindow};
+use crate::model::{
+    ActivityKind, Calendar, HardHumanConstraints, Minute, Problem, Task, TimeWindow,
+};
 use crate::objective::{daily_capacity, each_day};
 use std::collections::HashMap;
 
@@ -33,6 +35,11 @@ pub(crate) struct WorkAudit {
 
 pub(crate) fn exempt(task: &crate::model::Task) -> bool {
     task.locked || task.fixed_start.is_some()
+}
+
+pub(crate) fn consumes_work(task: &Task) -> bool {
+    task.kind == ActivityKind::Task
+        || (task.kind == ActivityKind::Routine && task.cognitive_load >= 0.5)
 }
 
 fn streaks(work: &[Work], gap: Minute) -> Vec<Streak> {

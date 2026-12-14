@@ -51,6 +51,12 @@ For opt-in hard limits, set `problem.execution_profile.hard_constraints` to a [`
 
 [`src/workload.rs`](src/workload.rs) contains the shared workload accounting and slot construction. Gaps shorter than the required break do not reset the stretch. Fixed and locked work counts toward a continuous stretch but cannot cause a violation on its own; it is excluded from the daily quota. The native placer and right-shift repair seek placements with enough recovery time and remaining daily capacity. Excess minutes count as hard objective violations. Replay applies the limits to actual work, including overruns, and carries work that does not fit into replanning. The standalone HiGHS model does not encode these limits.
 
+### Holistic personal scheduling
+
+With `problem.holistic = Some(HolisticProfile::default())`, Ordo can place the whole day jointly rather than scheduling work around fixed personal blocks. [`ActivityKind`](src/model.rs) distinguishes tasks, sleep, meals, recovery, routines, and discretionary time. `ProtectionTier` distinguishes essential, committed, flexible, and discretionary activities. Essential blocks and nightly sleep minima are hard requirements. Under overload, eligible flexible work can be deferred at a cost instead of displacing essential activities; fixed, committed, hard-deadline work and dependency-linked work are not silently dropped. Only tasks and high-load routines consume work capacity.
+
+[`HolisticProfile`](src/model.rs) is informed by [Borbély et al.'s two-process sleep model](https://doi.org/10.1111/jsr.12371). Process S is approximated by sleep debt carried across nights, which increases modeled fatigue after waking. Process C is a configurable circadian alertness curve used by `Calendar::full_24h_with_circadian` to score the timing of demanding work. The profile also scores bedtime regularity, pre-sleep wind-down, waking meal gaps, and discretionary shortfalls. `materialize_daily_needs` creates sleep, meal, recovery, and leisure blocks with flexible start times. These are planning approximations and preferences, not physiological predictions or medical advice. Holistic scheduling is off by default.
+
 ## Run
 
 Building HiGHS from source requires CMake, a C++ compiler, and libclang for Rust bindings. Set `LIBCLANG_PATH` if libclang is not installed in a standard location.
@@ -254,3 +260,20 @@ This comparison uses StaticFull in both arms, with paired 12-day disruptions on 
 | Fresh out-of-sample | Sustainable | 120 / 120 | 0 / 0 | 0 / 0 | 132/318 | 2,439,686 | 212 |
 
 The unconstrained planner already produced stretches of up to 285 minutes, so overruns were not the sole cause of marathon work. Overruns could also create violations absent from the plan by consuming a scheduled break. The sustainable preset eliminated continuous-work and daily-cap violations in both plans and replay and reduced pathological split episodes in both cohorts. The trade-off was about **20% higher weighted tardiness** on the original workloads despite five more on-time completions, and **66% higher weighted tardiness** with 39 fewer on-time completions on the fresh workloads. StaticFull remains the default with the hard limits disabled.
+
+### Seven-day, 24-hour holistic schedule audit
+
+```sh
+cargo run --release --bin ordo-bench -- --holistic
+```
+
+The [professional week](src/scenarios/holistic.rs) combines two project dependency graphs, fixed meetings, recurring exercise, and daily needs. The overloaded week adds more Sunday work than can fit, a late-afternoon outage, and urgent incident triage. EDF and Ordo use the same hard constraints and protection tiers. The table measures scheduled intervals independently of objective scores. Bedtime compliance excludes the first sleep block when it starts at the horizon boundary because its actual bedtime is outside the modeled week.
+
+| Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Professional | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 390 | 0 | 60.0 | 120 | 8/8 | 0/11 |
+| Professional | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 360 | 0 | 60.0 | 110 | 8/8 | 0/11 |
+| Overloaded | EDF | 8.0 / 8.0 | 7/7 | 0/6 | 21/21 | 0 | 360 | 0 | 60.0 | 120 | 12/19 | 5/22 |
+| Overloaded | Ordo | 8.0 / 8.0 | 7/7 | 6/6 | 21/21 | 0 | 450 | 0 | 60.0 | 110 | 12/19 | 5/22 |
+
+Both solvers protected all seven nights and 21 meals, and deferred five work items under overload. Ordo met all six observable bedtime windows and shortened the longest work stretch by 10 minutes in each fixture. It did not improve deadline counts and produced a longer maximum waking meal gap under overload: 450 minutes versus EDF's 360. Meal cadence and wind-down are soft preferences, not guarantees.

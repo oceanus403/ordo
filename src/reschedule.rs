@@ -654,6 +654,8 @@ mod tests {
             fixed_start: None,
             study_plan: None,
             locked: false,
+            kind: Default::default(),
+            protection: Default::default(),
         }
     }
 
@@ -665,6 +667,7 @@ mod tests {
             dependencies: vec![],
             study_plans: vec![],
             execution_profile: Default::default(),
+            holistic: None,
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 40 }], vec![]),
         }
     }

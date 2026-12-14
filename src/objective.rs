@@ -1,6 +1,6 @@
 use crate::model::{
-    Calendar, DeadlineKind, DepKind, HumanExecutionProfile, Minute, Problem, Schedule, SplitPolicy,
-    Task,
+    ActivityKind, Calendar, DeadlineKind, DepKind, HolisticProfile, HumanExecutionProfile, Minute,
+    Problem, ProtectionTier, Schedule, SplitPolicy, Task,
 };
 use crate::propagate::propagate;
 use crate::uncertainty::{
@@ -22,6 +22,7 @@ pub struct ObjectiveWeights {
     pub fatigue: f64,
     pub fragmentation: f64,
     pub workload_balance: f64,
+    pub physiological: f64,
 }
 
 impl Default for ObjectiveWeights {
@@ -39,6 +40,7 @@ impl Default for ObjectiveWeights {
             fatigue: 1.0 / 480.0,
             fragmentation: 1.0 / 480.0,
             workload_balance: 1.0 / 480.0,
+            physiological: 1.0 / DAY as f64,
         }
     }
 }
@@ -121,10 +123,15 @@ impl ObjectiveWeights {
             fatigue: 1.0 / cognitive_scale,
             fragmentation: 1.0 / work.max(ideal),
             workload_balance: 2.0 / cognitive_scale,
+            physiological: problem.holistic.map_or(0.0, |p| {
+                let days =
+                    (span(problem.horizon_start, problem.horizon_end) as f64 / DAY as f64).max(1.0);
+                1.0 / (days * p.target_sleep_min.max(p.min_sleep_min).max(1) as f64)
+            }),
         }
     }
 
-    fn criteria(self) -> [f64; 10] {
+    fn criteria(self) -> [f64; 11] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -136,6 +143,7 @@ impl ObjectiveWeights {
             self.fatigue,
             self.fragmentation,
             self.workload_balance,
+            self.physiological,
         ]
     }
 }
@@ -154,6 +162,7 @@ pub struct ObjectiveVector {
     pub fatigue_cost: f64,
     pub fragmentation_cost: f64,
     pub workload_balance_cost: f64,
+    pub physiological_cost: f64,
 }
 
 impl ObjectiveVector {
@@ -186,7 +195,7 @@ impl ObjectiveVector {
         compress(soft).min(f64::from_bits(1.0_f64.to_bits() - 1))
     }
 
-    /// All ten soft criteria are active. Hard violation magnitude takes
+    /// Hard violation magnitude takes
     /// precedence, with Pareto comparison used to break equal-violation ties.
     pub fn dominates(&self, other: &Self) -> bool {
         let hard_a = violation_cost(self.hard_violations);
@@ -205,7 +214,7 @@ impl ObjectiveVector {
         strictly_better
     }
 
-    fn criteria(self) -> [f64; 10] {
+    fn criteria(self) -> [f64; 11] {
         [
             self.weighted_tardiness,
             self.risk_cvar,
@@ -217,6 +226,7 @@ impl ObjectiveVector {
             self.fatigue_cost,
             self.fragmentation_cost,
             self.workload_balance_cost,
+            self.physiological_cost,
         ]
     }
 }
@@ -279,7 +289,23 @@ pub fn evaluate(
     for (i, (task, chunks)) in problem.tasks.iter().zip(&plan.chunks).enumerate() {
         let needed = i128::from(task.remaining_duration());
         let actual: i128 = chunks.iter().map(|c| span(c.start, c.end)).sum();
-        result.hard_violations += (needed - actual).abs() as f64;
+        if chunks.is_empty() && problem.deferrable(task) {
+            if task.kind != ActivityKind::Discretionary {
+                let due = task.deadline.filter(|d| d.kind == DeadlineKind::Soft);
+                let late = due.map_or(0, |d| span(d.time, problem.horizon_end).max(0));
+                result.weighted_tardiness += (late + needed) as f64
+                    * (valid_weight(task.priority) + deadline_weight(task)).max(1.0);
+            }
+        } else {
+            result.hard_violations += (needed - actual).abs() as f64;
+            if problem.holistic.is_some()
+                && task.protection == ProtectionTier::Essential
+                && actual == 0
+                && needed == 0
+            {
+                result.hard_violations += 1.0;
+            }
+        }
         match task.split {
             SplitPolicy::NonPreemptible => {
                 result.hard_violations += chunks.len().saturating_sub(1) as f64;
@@ -373,12 +399,22 @@ pub fn evaluate(
     if limits.active() {
         let work: Vec<_> = timeline
             .iter()
-            .map(|&(s, e, i)| (s, e, crate::workload::exempt(&problem.tasks[i])))
+            .filter_map(|&(s, e, i)| {
+                let task = &problem.tasks[i];
+                crate::workload::consumes_work(task).then(|| (s, e, crate::workload::exempt(task)))
+            })
             .collect();
         let audit = crate::workload::audit(problem, limits, &work);
         result.hard_violations += audit.continuous_excess as f64 + audit.daily_excess as f64;
     }
-    human_execution(problem, &timeline, &mut result);
+    let physiology = problem
+        .holistic
+        .map(|profile| physiological(problem, profile, &timeline));
+    if let Some(p) = &physiology {
+        result.physiological_cost = p.cost;
+        result.hard_violations += p.sleep_shortfall;
+    }
+    human_execution(problem, &timeline, physiology.as_ref(), &mut result);
 
     result.study_spacing_loss = study_spacing(problem, &times);
     result.risk_cvar = deadline_risks(problem, &plan, &ProactiveConfig::default())
@@ -564,9 +600,95 @@ pub(crate) fn daily_cost(load: f64, capacity: f64, profile: HumanExecutionProfil
     (load * load + excess * excess) / capacity.max(1.0)
 }
 
+pub(crate) struct Physiology {
+    pub cost: f64,
+    sleep_shortfall: f64,
+    debt: Vec<(Minute, f64)>,
+}
+
+pub(crate) fn physiological(
+    problem: &Problem,
+    profile: HolisticProfile,
+    timeline: &[(Minute, Minute, usize)],
+) -> Physiology {
+    let mut result = Physiology {
+        cost: 0.0,
+        sleep_shortfall: 0.0,
+        debt: Vec::new(),
+    };
+    let mut sleep = BTreeMap::<Minute, (Minute, f64)>::new();
+    let mut leisure = BTreeMap::<Minute, f64>::new();
+    let mut high_work = Vec::<(Minute, Minute, f64)>::new();
+    let mut last_pause = problem.horizon_start;
+    let meal_gap = i128::from(profile.max_meal_gap_min.max(0));
+    for &(start, end, i) in timeline {
+        let task = &problem.tasks[i];
+        let (start, end) = (
+            start.max(problem.horizon_start),
+            end.min(problem.horizon_end),
+        );
+        if end <= start {
+            continue;
+        }
+        match task.kind {
+            ActivityKind::Sleep | ActivityKind::Meal => {
+                result.cost += (span(last_pause, start) - meal_gap).max(0) as f64;
+                last_pause = last_pause.max(end);
+                if task.kind == ActivityKind::Sleep {
+                    let night = sleep.entry((end - 1).div_euclid(DAY)).or_insert((end, 0.0));
+                    night.0 = night.0.max(end);
+                    night.1 += span(start, end) as f64;
+                    // A truncated first night cannot start before the horizon.
+                    if start != problem.horizon_start {
+                        result.cost += profile.bedtime_distance(start) as f64;
+                    }
+                    let wind_down = start.saturating_sub(profile.pre_sleep_wind_down_min.max(0));
+                    for &(s, e, load) in high_work
+                        .iter()
+                        .rev()
+                        .take_while(|&&(_, e, _)| e > wind_down)
+                    {
+                        result.cost += span(s.max(wind_down), e.min(start)).max(0) as f64 * load;
+                    }
+                }
+            }
+            ActivityKind::Task if cognitive_load(task) >= 0.5 => {
+                high_work.push((start, end, cognitive_load(task)));
+            }
+            ActivityKind::Discretionary => each_day(start, end, |day, s, e| {
+                *leisure.entry(day).or_default() += span(s, e) as f64;
+            }),
+            _ => {}
+        }
+    }
+    result.cost += (span(last_pause, problem.horizon_end) - meal_gap).max(0) as f64;
+
+    let minimum = profile.min_sleep_min.max(0) as f64;
+    let target = (profile.target_sleep_min as f64).max(minimum).max(1.0);
+    let first = problem.horizon_start.div_euclid(DAY)
+        + Minute::from(problem.horizon_start.rem_euclid(DAY) != 0);
+    let stop = problem.horizon_end.div_euclid(DAY);
+    let mut debt = 0.0_f64;
+    for day in first..stop {
+        let (wake, slept) = sleep
+            .get(&day)
+            .copied()
+            .unwrap_or((day.saturating_add(1).saturating_mul(DAY), 0.0));
+        result.sleep_shortfall += (minimum - slept).max(0.0);
+        debt = (debt + target - slept).max(0.0);
+        result.debt.push((wake, debt / target));
+        result.cost += debt
+            + (profile.min_daily_discretionary_min as f64
+                - leisure.get(&day).copied().unwrap_or_default())
+            .max(0.0);
+    }
+    result
+}
+
 fn human_execution(
     problem: &Problem,
     timeline: &[(Minute, Minute, usize)],
+    physiology: Option<&Physiology>,
     result: &mut ObjectiveVector,
 ) {
     let profile = problem.execution_profile;
@@ -581,8 +703,22 @@ fn human_execution(
                 attention_switch(profile, &problem.tasks[last_task], task, gap);
             fatigue.recover(profile, gap);
         }
-        let load = cognitive_load(task);
-        result.fatigue_cost += fatigue.work(profile, span(start, end) as f64, load);
+        let duration = span(start, end) as f64;
+        let restorative = physiology.is_some() && task.kind == ActivityKind::Recovery;
+        let load = if restorative {
+            0.0
+        } else {
+            cognitive_load(task)
+        };
+        if restorative {
+            fatigue.recover(profile, 2.0 * duration);
+        } else {
+            let debt = physiology.map_or(0.0, |p| {
+                let i = p.debt.partition_point(|&(wake, _)| wake <= start);
+                i.checked_sub(1).map_or(0.0, |i| p.debt[i].1)
+            });
+            result.fatigue_cost += fatigue.work(profile, duration, load) * (1.0 + debt);
+        }
         if load > 0.0 {
             each_day(
                 start.max(problem.horizon_start),
@@ -754,6 +890,8 @@ mod tests {
             fixed_start: None,
             study_plan: None,
             locked: false,
+            kind: Default::default(),
+            protection: Default::default(),
         }
     }
 
@@ -765,6 +903,7 @@ mod tests {
             dependencies: vec![],
             study_plans: vec![],
             execution_profile: Default::default(),
+            holistic: None,
             calendar: Calendar::new(vec![TimeWindow { start: 0, end: 100 }], vec![]),
         }
     }
@@ -779,6 +918,82 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn holistic_sleep_floor_and_essential_meals_are_hard() {
+        let profile = HolisticProfile::default();
+        let mut id = 0;
+        let mut p = problem(profile.materialize_daily_needs(1, &mut id));
+        p.horizon_end = DAY;
+        p.calendar = Calendar::full_24h_with_circadian(1, &profile, &[]);
+        p.holistic = Some(profile);
+        let rest = [(0, 0, 480), (1, 480, 510), (2, 720, 750), (3, 1050, 1080)];
+        assert!(evaluate(&p, &schedule(&rest), None).is_feasible());
+        assert!(!evaluate(&p, &schedule(&rest[..3]), None).is_feasible());
+        assert!(!evaluate(&p, &Schedule::default(), None).is_feasible());
+        p.tasks[0].duration = DurationDist::Deterministic(400);
+        let short = schedule(&[(0, 0, 400), rest[1], rest[2], rest[3]]);
+        assert_eq!(evaluate(&p, &short, None).hard_violations, 20.0);
+    }
+
+    #[test]
+    fn holistic_recovery_beats_idle_and_does_not_consume_work_quota() {
+        let mut a = task(0, 110);
+        a.cognitive_load = 1.0;
+        let mut b = a.clone();
+        b.id = TaskId(2);
+        let mut p = problem(vec![a, b]);
+        p.horizon_end = 240;
+        p.calendar = Calendar::new(vec![TimeWindow { start: 0, end: 240 }], vec![]);
+        p.holistic = Some(HolisticProfile::default());
+        p.execution_profile.hard_constraints = crate::model::HardHumanConstraints {
+            max_daily_work_ratio: Some(0.92),
+            ..crate::model::HardHumanConstraints::sustainable()
+        };
+        let work = [(0, 0, 110), (2, 130, 240)];
+        let idle = evaluate(&p, &schedule(&work), None);
+        let mut recovery = task(1, 20);
+        recovery.kind = ActivityKind::Recovery;
+        p.tasks.push(recovery);
+        let with_recovery = evaluate(&p, &schedule(&[work[0], (1, 110, 130), work[1]]), None);
+        assert!(with_recovery.is_feasible());
+        assert!(with_recovery.fatigue_cost < idle.fatigue_cost);
+        p.tasks[2].kind = ActivityKind::Routine;
+        p.tasks[2].cognitive_load = 0.5;
+        assert!(!evaluate(&p, &schedule(&[work[0], (1, 110, 130), work[1]]), None).is_feasible());
+    }
+
+    #[test]
+    fn holistic_wind_down_and_sleep_debt_affect_distinct_costs() {
+        let mut sleep = task(0, 480);
+        sleep.kind = ActivityKind::Sleep;
+        let mut deep = task(1, 120);
+        deep.cognitive_load = 1.0;
+        let mut p = problem(vec![sleep, deep]);
+        p.horizon_end = DAY + 600;
+        p.calendar = Calendar::new(
+            vec![TimeWindow {
+                start: 0,
+                end: p.horizon_end,
+            }],
+            vec![],
+        );
+        p.holistic = Some(HolisticProfile::default());
+        let regular = evaluate(&p, &schedule(&[(0, 1320, 1800), (1, 1140, 1260)]), None);
+        let crowded = evaluate(&p, &schedule(&[(0, 1320, 1800), (1, 1200, 1320)]), None);
+        assert_eq!(
+            crowded.physiological_cost - regular.physiological_cost,
+            60.0
+        );
+
+        p.horizon_end = DAY;
+        let rested = evaluate(&p, &schedule(&[(0, 0, 480), (1, 660, 780)]), None);
+        p.tasks[0].duration = DurationDist::Deterministic(420);
+        let short = evaluate(&p, &schedule(&[(0, 60, 480), (1, 660, 780)]), None);
+        assert!(short.is_feasible() && rested.is_feasible());
+        assert!(short.fatigue_cost > rested.fatigue_cost);
+        assert!(short.physiological_cost > rested.physiological_cost);
     }
 
     #[test]

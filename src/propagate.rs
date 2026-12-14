@@ -54,9 +54,23 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
     let origin = 2 * tasks.len();
     let mut base = Vec::new();
     let mut limits = Vec::with_capacity(tasks.len());
+    let deferrable: Vec<_> = tasks.iter().map(|task| problem.deferrable(task)).collect();
     for (i, task) in tasks.iter().enumerate() {
         let (s, f) = (2 * i, 2 * i + 1);
-        let duration = i128::from(task.remaining_duration());
+        let release = task.release.max(problem.horizon_start);
+        let deadline = task
+            .deadline
+            .filter(|d| d.kind == DeadlineKind::Hard)
+            .map_or(problem.horizon_end, |d| d.time.min(problem.horizon_end));
+        let (release, deadline) = if deferrable[i] {
+            (release.min(deadline), deadline)
+        } else {
+            (release, deadline)
+        };
+        let mut duration = i128::from(task.remaining_duration());
+        if deferrable[i] {
+            duration = duration.min(i128::from(deadline) - i128::from(release));
+        }
         constrain(&mut base, f, s, -duration);
         if task.split == SplitPolicy::NonPreemptible || duration == 0 {
             constrain(&mut base, s, f, duration);
@@ -65,11 +79,6 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
             constrain(&mut base, origin, s, i128::from(at));
             constrain(&mut base, s, origin, -i128::from(at));
         }
-        let release = task.release.max(problem.horizon_start);
-        let deadline = task
-            .deadline
-            .filter(|d| d.kind == DeadlineKind::Hard)
-            .map_or(problem.horizon_end, |d| d.time.min(problem.horizon_end));
         limits.push((i128::from(release), i128::from(deadline)));
     }
 
@@ -113,9 +122,11 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
             .iter()
             .map(|b| (i128::from(b.es), i128::from(b.lf)))
             .collect();
-        for ((task, b), (release, deadline)) in tasks.iter().zip(&bounds).zip(&mut tightened) {
+        for (i, ((task, b), (release, deadline))) in
+            tasks.iter().zip(&bounds).zip(&mut tightened).enumerate()
+        {
             let duration = task.remaining_duration();
-            if task.split != SplitPolicy::NonPreemptible || duration == 0 {
+            if deferrable[i] || task.split != SplitPolicy::NonPreemptible || duration == 0 {
                 continue;
             }
             let Some(es) = problem.calendar.earliest_fit(b.es, duration) else {
@@ -133,8 +144,8 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
             *release = i128::from(es);
             *deadline = i128::from(ls) + i128::from(duration);
         }
-        unary_pass(tasks, &bounds, false, &mut tightened)?;
-        unary_pass(tasks, &bounds, true, &mut tightened)?;
+        unary_pass(tasks, &bounds, &deferrable, false, &mut tightened)?;
+        unary_pass(tasks, &bounds, &deferrable, true, &mut tightened)?;
 
         if bounds
             .iter()
@@ -240,6 +251,7 @@ struct Job {
 fn unary_pass(
     tasks: &[Task],
     bounds: &[TimeBounds],
+    deferrable: &[bool],
     reverse: bool,
     tightened: &mut [(i128, i128)],
 ) -> Result<(), Conflict> {
@@ -249,7 +261,7 @@ fn unary_pass(
         .enumerate()
         .filter_map(|(index, (task, b))| {
             let duration = i128::from(task.remaining_duration());
-            if task.split != SplitPolicy::NonPreemptible || duration == 0 {
+            if deferrable[index] || task.split != SplitPolicy::NonPreemptible || duration == 0 {
                 return None;
             }
             let (release, deadline) = if reverse {
@@ -401,6 +413,8 @@ mod tests {
             fixed_start: None,
             study_plan: None,
             locked: false,
+            kind: Default::default(),
+            protection: Default::default(),
         }
     }
 
@@ -435,6 +449,7 @@ mod tests {
             ),
             study_plans: vec![],
             execution_profile: Default::default(),
+            holistic: None,
         }
     }
 

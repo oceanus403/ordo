@@ -1,5 +1,6 @@
 //! Reproducible workloads for comparing scheduling policies without external datasets.
 
+pub mod holistic;
 pub mod inspection;
 pub mod simulation;
 
@@ -37,6 +38,8 @@ fn task(id: usize, name: impl Into<String>, minutes: Minute) -> Task {
         fixed_start: None,
         study_plan: None,
         locked: false,
+        kind: Default::default(),
+        protection: Default::default(),
     }
 }
 
@@ -67,6 +70,7 @@ fn blank(horizon_end: Minute, calendar: Calendar) -> Problem {
         calendar,
         study_plans: vec![],
         execution_profile: Default::default(),
+        holistic: None,
     }
 }
 

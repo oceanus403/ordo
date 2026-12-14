@@ -8,6 +8,9 @@ use ordo::model::{
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::{BiasTracker, ReschedulePolicy};
+use ordo::scenarios::holistic::{
+    audit_holistic_schedule, holistic_overloaded_week, holistic_professional_week,
+};
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
@@ -24,6 +27,55 @@ use ordo::solver::{SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
+
+#[test]
+fn holistic_weeks_protect_daily_needs_under_normal_and_overloaded_work() {
+    for (problem, overloaded) in [
+        (holistic_professional_week(), false),
+        (holistic_overloaded_week(), true),
+    ] {
+        let config = SolverConfig {
+            iterations: 24,
+            enable_exact_refinement: false,
+            ..SolverConfig::for_problem(&problem)
+        };
+        let solved = solve(&problem, &config).unwrap();
+        assert_eq!(
+            evaluate(&problem, &solved.schedule, None).hard_violations,
+            0.0
+        );
+        let report = audit_holistic_schedule(&problem, &solved.schedule);
+        assert_eq!((report.nights_at_least_seven_hours, report.nights), (7, 7));
+        assert_eq!(
+            (
+                report.essential_meals_scheduled,
+                report.essential_meals_required
+            ),
+            (21, 21)
+        );
+        assert_eq!(report.essential_violations, 0, "{report:?}");
+        assert_eq!(report.wind_down_violations, 0, "{report:?}");
+        assert!(report.max_continuous_work_min <= 120, "{report:?}");
+        if overloaded {
+            assert!(report.work_deferred > 0, "{report:?}");
+            assert!(solved.objective.weighted_tardiness > 0.0);
+        } else {
+            assert_eq!(report.work_deferred, 0, "{report:?}");
+        }
+    }
+}
+
+#[test]
+fn holistic_audit_counts_unplaced_essential_activities_and_nights() {
+    let problem = holistic_professional_week();
+    let report = audit_holistic_schedule(&problem, &Schedule::default());
+    assert_eq!(report.nights_at_least_seven_hours, 0);
+    assert_eq!(report.min_nightly_sleep_hours, 0.0);
+    assert_eq!(report.essential_meals_scheduled, 0);
+    assert_eq!(report.essential_violations, 35);
+    assert_eq!(report.work_deferred, report.work_tasks);
+    assert_eq!(report.max_continuous_work_min, 0);
+}
 
 #[test]
 fn inherent_short_work_is_not_pathological_fragmentation() {

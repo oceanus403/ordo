@@ -247,6 +247,7 @@ pub(crate) fn audit_workload<'a>(
     chunks: impl Iterator<Item = (Minute, Minute, &'a Task)>,
 ) -> crate::workload::WorkAudit {
     let mut work: Vec<_> = chunks
+        .filter(|&(_, _, t)| crate::workload::consumes_work(t))
         .map(|(s, e, t)| (s, e, crate::workload::exempt(t)))
         .collect();
     work.sort_unstable();

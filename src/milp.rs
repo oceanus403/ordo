@@ -148,6 +148,7 @@ fn solve_model(
                 dependencies: vec![],
                 study_plans: vec![],
                 execution_profile: problem.execution_profile,
+                holistic: None,
             };
             if !evaluate(
                 &isolated,
@@ -468,6 +469,8 @@ mod tests {
             fixed_start: None,
             study_plan: None,
             locked: false,
+            kind: Default::default(),
+            protection: Default::default(),
         }
     }
 
@@ -486,6 +489,7 @@ mod tests {
             ),
             study_plans: vec![],
             execution_profile: Default::default(),
+            holistic: None,
         }
     }
 

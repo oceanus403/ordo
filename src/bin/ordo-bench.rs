@@ -7,6 +7,9 @@ use ordo::model::{Problem, SplitPolicy};
 use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
+use ordo::scenarios::holistic::{
+    audit_holistic_schedule, holistic_overloaded_week, holistic_professional_week,
+};
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
@@ -839,9 +842,56 @@ fn run_sustainable() -> Result<(), String> {
     Ok(())
 }
 
+fn run_holistic() -> Result<(), String> {
+    println!("### Seven-day, 24-hour holistic schedule audit\n");
+    println!(
+        "| Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (scenario, problem) in [
+        ("Professional", holistic_professional_week()),
+        ("Overloaded", holistic_overloaded_week()),
+    ] {
+        let config = SolverConfig {
+            iterations: 24,
+            enable_exact_refinement: false,
+            ..SolverConfig::for_problem(&problem)
+        };
+        let edf = solve_edf(&problem);
+        let ordo = solve(&problem, &config).map(|r| r.schedule);
+        for (solver, result) in [("EDF", edf), ("Ordo", ordo)] {
+            let schedule = result.map_err(|e| format!("{scenario} {solver}: {e:?}"))?;
+            let a = audit_holistic_schedule(&problem, &schedule);
+            println!(
+                "| {scenario} | {solver} | {:.1} / {:.1} | {}/{} | {}/{} | {}/{} | {} | {} | {} | {:.1} | {} | {}/{} | {}/{} |",
+                a.min_nightly_sleep_hours,
+                a.mean_nightly_sleep_hours,
+                a.nights_at_least_seven_hours,
+                a.nights,
+                a.bedtimes_in_window,
+                a.bedtimes_observed,
+                a.essential_meals_scheduled,
+                a.essential_meals_required,
+                a.essential_violations,
+                a.max_waking_meal_gap_min,
+                a.wind_down_violations,
+                a.mean_daily_discretionary_min,
+                a.max_continuous_work_min,
+                a.work_on_time,
+                a.work_deadlines,
+                a.work_deferred,
+                a.work_tasks,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let result = if arguments.iter().any(|arg| arg == "--sustainable") {
+    let result = if arguments.iter().any(|arg| arg == "--holistic") {
+        run_holistic()
+    } else if arguments.iter().any(|arg| arg == "--sustainable") {
         run_sustainable()
     } else if arguments.iter().any(|arg| arg == "--factorial") {
         run_factorial()
