@@ -304,6 +304,34 @@ impl<'a> Engine<'a> {
         calendar
     }
 
+    fn placement_work(&self, layout: &Layout) -> Vec<crate::workload::Work> {
+        let mut work: Vec<_> = layout
+            .iter()
+            .zip(&self.problem.tasks)
+            .flat_map(|(p, task)| {
+                p.iter().flat_map(move |p| {
+                    p.chunks
+                        .iter()
+                        .map(move |c| (c.start, c.end, crate::workload::exempt(task)))
+                })
+            })
+            .collect();
+        work.sort_unstable();
+        work
+    }
+
+    fn workload_allows(&self, work: &[crate::workload::Work], candidate: &ScheduledTask) -> bool {
+        let mut combined = work.to_vec();
+        combined.extend(candidate.chunks.iter().map(|c| (c.start, c.end, false)));
+        combined.sort_unstable();
+        let audit = crate::workload::audit(
+            self.problem,
+            self.problem.execution_profile.hard_constraints,
+            &combined,
+        );
+        audit.continuous_excess == 0 && audit.daily_excess == 0
+    }
+
     fn limits(&self, i: usize, layout: &Layout, floor: Option<Minute>) -> Option<TimeBounds> {
         let b = self.bounds.bounds[i];
         let (mut es, mut ls, mut ef, mut lf) = (
@@ -434,15 +462,79 @@ impl<'a> Engine<'a> {
         starts.sort_unstable();
         starts.dedup();
         let mut result = Vec::new();
+        let workload = (profile.hard_constraints.active() && !crate::workload::exempt(task))
+            .then(|| self.placement_work(layout));
         let mut add = |chunks: Vec<ScheduledChunk>| {
             let candidate = ScheduledTask {
                 task_id: task.id,
                 chunks,
             };
-            if valid_placement(task, free, b, &candidate) && !result.contains(&candidate) {
+            if valid_placement(task, free, b, &candidate)
+                && workload
+                    .as_ref()
+                    .is_none_or(|work| self.workload_allows(work, &candidate))
+                && !result.contains(&candidate)
+            {
                 result.push(candidate);
             }
         };
+        if let Some(work) = &workload
+            && dur > 0
+        {
+            let minimum = match task.split {
+                SplitPolicy::NonPreemptible => dur,
+                SplitPolicy::Preemptible { min_chunk, .. } => min_chunk,
+            };
+            for reverse in [false, true] {
+                let paced = crate::workload::slots(
+                    self.problem,
+                    free,
+                    work,
+                    TimeWindow {
+                        start: b.es,
+                        end: b.lf,
+                    },
+                    minimum,
+                    reverse,
+                );
+                match task.split {
+                    SplitPolicy::NonPreemptible => {
+                        for (lo, hi) in start_ranges(&paced, b, dur) {
+                            if !rich && (reverse || lo != hi) {
+                                let start = if reverse { hi } else { lo };
+                                add(vec![ScheduledChunk {
+                                    start,
+                                    end: start + dur,
+                                }]);
+                            } else {
+                                for start in [lo, hi] {
+                                    add(vec![ScheduledChunk {
+                                        start,
+                                        end: start + dur,
+                                    }]);
+                                }
+                            }
+                            if !rich {
+                                break;
+                            }
+                        }
+                    }
+                    SplitPolicy::Preemptible {
+                        min_chunk,
+                        max_chunk,
+                        ..
+                    } => {
+                        for after in [b.es, b.ef.saturating_sub(dur).max(b.es)] {
+                            if let Some(windows) =
+                                paced.earliest_preemptible_finish(after, dur, min_chunk, max_chunk)
+                            {
+                                add(windows.into_iter().map(to_chunk).collect());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if dur == 0 || task.split == SplitPolicy::NonPreemptible {
             for (lo, hi) in start_ranges(free, b, dur) {
                 add(vec![ScheduledChunk {
@@ -2068,7 +2160,10 @@ pub(crate) fn right_shift(
             continue;
         };
         let free = engine.free(&layout);
-        let place = if valid_placement(&problem.tasks[i], &free, bounds, old) {
+        let place = if valid_placement(&problem.tasks[i], &free, bounds, old)
+            && (!problem.execution_profile.hard_constraints.active()
+                || engine.workload_allows(&engine.placement_work(&layout), old))
+        {
             Some(old.clone())
         } else {
             engine
@@ -2236,13 +2331,19 @@ fn propagate_right_shift(
     }
     for (j, &(_, i, _)) in jobs.iter().enumerate() {
         let start = starts[j] as Minute;
-        layout[i] = Some(ScheduledTask {
+        let candidate = ScheduledTask {
             task_id: engine.problem.tasks[i].id,
             chunks: vec![ScheduledChunk {
                 start,
                 end: start + durations[j],
             }],
-        });
+        };
+        if engine.problem.execution_profile.hard_constraints.active()
+            && !engine.workload_allows(&engine.placement_work(&layout), &candidate)
+        {
+            return None;
+        }
+        layout[i] = Some(candidate);
     }
     Some(layout)
 }

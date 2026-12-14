@@ -2,8 +2,8 @@ use ordo::baselines::{
     MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing, solve_tabu_search,
 };
 use ordo::model::{
-    Calendar, Deadline, DeadlineKind, DurationDist, Problem, Schedule, ScheduledChunk,
-    ScheduledTask, SplitPolicy, TaskId, TimeWindow,
+    Calendar, Deadline, DeadlineKind, DurationDist, HardHumanConstraints, Problem, Schedule,
+    ScheduledChunk, ScheduledTask, SplitPolicy, TaskId, TimeWindow,
 };
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
@@ -12,7 +12,7 @@ use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
     solve_clairvoyant, study_adaptive_ablation, study_adaptive_controller,
-    study_adaptive_factorial, study_execution,
+    study_adaptive_factorial, study_execution, study_human_constraints,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
@@ -298,6 +298,124 @@ const HELD_OUT_WORKLOADS: [(u64, f64); 4] =
     [(2047, 0.46), (3253, 0.56), (4787, 0.66), (6131, 0.76)];
 const FRESH_WORKLOADS: [(u64, f64); 4] =
     [(10037, 0.44), (12239, 0.53), (15413, 0.67), (18217, 0.78)];
+
+#[test]
+fn hard_human_constraints_distinguish_recovery_daily_limits_and_fixed_work() {
+    let mut problem = multi_project_workweek();
+    problem.tasks.truncate(3);
+    problem.dependencies.clear();
+    problem.horizon_end = 2 * 1440;
+    problem.calendar = Calendar::new(
+        vec![
+            TimeWindow { start: 0, end: 180 },
+            TimeWindow {
+                start: 1440,
+                end: 1620,
+            },
+        ],
+        vec![],
+    );
+    problem.execution_profile.hard_constraints = HardHumanConstraints::sustainable();
+    let make = |id, start, end| ScheduledTask {
+        task_id: id,
+        chunks: vec![ScheduledChunk { start, end }],
+    };
+    for (task, duration) in problem.tasks.iter_mut().zip([70, 70, 30]) {
+        task.release = 0;
+        task.deadline = None;
+        task.duration = DurationDist::Deterministic(duration);
+        task.split = SplitPolicy::NonPreemptible;
+    }
+    let [a, b, c] = [
+        problem.tasks[0].id,
+        problem.tasks[1].id,
+        problem.tasks[2].id,
+    ];
+    let mut plan = Schedule {
+        tasks: vec![make(a, 0, 70), make(b, 79, 149), make(c, 150, 180)],
+    };
+    let s = inspect(&problem, &plan).structure;
+    assert_eq!(s.max_continuous_work_min, 170);
+    assert_eq!(s.continuous_work_violations, 1);
+    assert_eq!(s.daily_work_violations, 1);
+    assert_eq!(evaluate(&problem, &plan, None).hard_violations, 50.0 + 17.0);
+    plan.tasks[1] = make(b, 85, 155);
+    plan.tasks[2] = make(c, 1440, 1470);
+    assert!(evaluate(&problem, &plan, None).is_feasible());
+    problem.tasks[0].fixed_start = Some(0);
+    problem.tasks[0].duration = DurationDist::Deterministic(140);
+    plan.tasks[0] = make(a, 0, 140);
+    plan.tasks[1] = make(b, 1485, 1555);
+    assert!(evaluate(&problem, &plan, None).is_feasible());
+    let mut empty = problem.clone();
+    empty.tasks.clear();
+    assert!(evaluate(&empty, &Schedule::default(), None).is_feasible());
+}
+
+#[test]
+fn sustainable_human_constraints_are_feasible_on_planning_fixtures() {
+    let fixtures = [multi_project_workweek(), university_study_plan()]
+        .into_iter()
+        .chain(
+            FRESH_WORKLOADS
+                .map(|(seed, utilization)| generate_unseen_workload(seed, 10, utilization)),
+        );
+    for mut problem in fixtures {
+        problem.execution_profile.hard_constraints = HardHumanConstraints::sustainable();
+        let mut config = SolverConfig::for_problem(&problem);
+        config.enable_exact_refinement = false;
+        let plan = solve(&problem, &config).unwrap();
+        assert!(plan.objective.is_feasible(), "{:?}", plan.objective);
+        let metrics = inspect(&problem, &plan.schedule).structure;
+        assert_eq!(metrics.continuous_work_violations, 0);
+        assert_eq!(metrics.daily_work_violations, 0);
+        eprintln!(
+            "fixture: {} tasks, max work {} minutes",
+            problem.tasks.len(),
+            metrics.max_continuous_work_min
+        );
+    }
+}
+
+#[test]
+#[ignore = "runs 20 paired 12-day release replays"]
+fn sustainable_human_constraints_replay_study() {
+    let config = ExecutionSimConfig::default();
+    eprintln!(
+        "cohort,seed,policy,planned_max,realized_max,planned_violations,realized_violations,on_time,deadlines,tardiness,splits"
+    );
+    for (cohort, seeds) in [
+        ("original", ORIGINAL_WORKLOADS.as_slice()),
+        ("fresh", FRESH_WORKLOADS.as_slice()),
+    ] {
+        let paired: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, utilization)| (seed, study_human_constraints(seed, utilization, &config)))
+            .collect();
+        for (seed, outcomes) in paired {
+            for (policy, r) in ["StaticFull", "Sustainable"].into_iter().zip(outcomes) {
+                eprintln!(
+                    "{cohort},{seed},{policy},{},{},{},{},{},{},{:.0},{}",
+                    r.max_planned_continuous_work_min,
+                    r.max_realized_continuous_work_min,
+                    r.planned_continuous_violations,
+                    r.realized_continuous_violations,
+                    r.on_time_tasks,
+                    r.deadlined_tasks,
+                    r.cumulative_weighted_tardiness,
+                    r.pathological_short_splits
+                );
+                if policy == "Sustainable" {
+                    assert!(r.history_preserved, "seed {seed}");
+                    assert_eq!(r.planned_continuous_violations, 0, "seed {seed}");
+                    assert_eq!(r.realized_continuous_violations, 0, "seed {seed}");
+                    assert_eq!(r.planned_daily_work_violations, 0, "seed {seed}");
+                    assert_eq!(r.realized_daily_work_violations, 0, "seed {seed}");
+                }
+            }
+        }
+    }
+}
 
 #[test]
 #[ignore = "runs 42 paired 12-day release replays"]

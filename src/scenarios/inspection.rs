@@ -36,6 +36,9 @@ pub struct Structure {
     pub breaks: usize,
     pub mean_break: f64,
     pub longest_work: Minute,
+    pub max_continuous_work_min: Minute,
+    pub continuous_work_violations: usize,
+    pub daily_work_violations: usize,
     pub switches: usize,
     pub daily_minutes: [f64; 4],
     pub daily_cv: f64,
@@ -121,6 +124,10 @@ pub fn inspect<'a>(problem: &'a Problem, schedule: &Schedule) -> Inspection<'a> 
         s.chunks_per_split /= s.split_tasks as f64;
     }
     chunks.sort_unstable_by_key(|c| (c.start, c.end, c.task.id));
+    let workload = audit_workload(problem, chunks.iter().map(|c| (c.start, c.end, c.task)));
+    s.max_continuous_work_min = workload.longest;
+    s.continuous_work_violations = workload.continuous_violations;
+    s.daily_work_violations = workload.daily_violations;
     let mut lengths = chunks.iter().map(|c| c.end - c.start).collect::<Vec<_>>();
     lengths.sort_unstable();
     if !lengths.is_empty() {
@@ -233,4 +240,15 @@ pub fn inspect<'a>(problem: &'a Problem, schedule: &Schedule) -> Inspection<'a> 
         days,
         structure: s,
     }
+}
+
+pub(crate) fn audit_workload<'a>(
+    problem: &Problem,
+    chunks: impl Iterator<Item = (Minute, Minute, &'a Task)>,
+) -> crate::workload::WorkAudit {
+    let mut work: Vec<_> = chunks
+        .map(|(s, e, t)| (s, e, crate::workload::exempt(t)))
+        .collect();
+    work.sort_unstable();
+    crate::workload::audit(problem, problem.execution_profile.hard_constraints, &work)
 }

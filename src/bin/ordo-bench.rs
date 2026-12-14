@@ -11,6 +11,7 @@ use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
     ExecutionOutcome, ExecutionSimConfig, generate_unseen_workload, simulate_long_running,
     study_adaptive_ablation, study_adaptive_controller, study_adaptive_factorial, study_execution,
+    study_human_constraints,
 };
 use ordo::scenarios::{
     BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
@@ -773,9 +774,76 @@ fn run_factorial() -> Result<(), String> {
     Ok(())
 }
 
+fn run_sustainable() -> Result<(), String> {
+    let config = ExecutionSimConfig::default();
+    let original: Vec<_> = config
+        .seeds
+        .iter()
+        .copied()
+        .zip(ORIGINAL_UTILIZATIONS)
+        .collect();
+    println!("### StaticFull: planned vs. realized work with sustainable constraints\n");
+    println!(
+        "Paired {}-day disrupted replays. Both arms are measured against the 120-minute cap, 15-minute recovery break, and 85% daily cap; only Sustainable enforces them. Maxima are per cohort; violations and deadline outcomes are pooled. Planned violations are counted per emitted plan.\n",
+        config.days
+    );
+    println!(
+        "| Cohort | StaticFull configuration | Planned / realized max (min) | Planned / realized continuous violations | Planned / realized daily-cap violations | On time | Weighted tardiness | Pathological split episodes |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|---:|");
+    for (cohort, seeds) in [
+        ("Original", original.as_slice()),
+        ("Fresh out-of-sample", FRESH_WORKLOADS.as_slice()),
+    ] {
+        let rows: Vec<_> = seeds
+            .par_iter()
+            .map(|&(seed, percent)| {
+                study_human_constraints(seed, f64::from(percent) / 100.0, &config)
+            })
+            .collect();
+        for (index, label) in ["Unconstrained", "Sustainable"].into_iter().enumerate() {
+            let outcomes = || rows.iter().map(|row| &row[index]);
+            println!(
+                "| {cohort} | {label} | {} / {} | {} / {} | {} / {} | {}/{} | {:.0} | {} |",
+                outcomes()
+                    .map(|o| o.max_planned_continuous_work_min)
+                    .max()
+                    .unwrap_or_default(),
+                outcomes()
+                    .map(|o| o.max_realized_continuous_work_min)
+                    .max()
+                    .unwrap_or_default(),
+                outcomes()
+                    .map(|o| o.planned_continuous_violations)
+                    .sum::<usize>(),
+                outcomes()
+                    .map(|o| o.realized_continuous_violations)
+                    .sum::<usize>(),
+                outcomes()
+                    .map(|o| o.planned_daily_work_violations)
+                    .sum::<usize>(),
+                outcomes()
+                    .map(|o| o.realized_daily_work_violations)
+                    .sum::<usize>(),
+                outcomes().map(|o| o.on_time_tasks).sum::<usize>(),
+                outcomes().map(|o| o.deadlined_tasks).sum::<usize>(),
+                outcomes()
+                    .map(|o| o.cumulative_weighted_tardiness)
+                    .sum::<f64>(),
+                outcomes()
+                    .map(|o| o.pathological_short_splits)
+                    .sum::<usize>(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let result = if arguments.iter().any(|arg| arg == "--factorial") {
+    let result = if arguments.iter().any(|arg| arg == "--sustainable") {
+        run_sustainable()
+    } else if arguments.iter().any(|arg| arg == "--factorial") {
         run_factorial()
     } else if arguments.iter().any(|arg| arg == "--ablation") {
         run_ablation()

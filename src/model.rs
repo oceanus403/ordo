@@ -637,7 +637,40 @@ impl Schedule {
     }
 }
 
-/// Soft planning preferences, not physiological limits or feasibility rules.
+/// Optional hard constraints on movable work. Fixed and locked work is exempt
+/// from the daily limit and cannot violate the continuous limit by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HardHumanConstraints {
+    pub max_continuous_work_min: Option<Minute>,
+    pub min_recovery_break_min: Minute,
+    pub max_daily_work_ratio: Option<f64>,
+}
+
+impl HardHumanConstraints {
+    pub const fn sustainable() -> Self {
+        Self {
+            max_continuous_work_min: Some(120),
+            min_recovery_break_min: 15,
+            max_daily_work_ratio: Some(0.85),
+        }
+    }
+
+    pub(crate) fn recovery_gap(self) -> Minute {
+        self.min_recovery_break_min.max(1)
+    }
+
+    pub(crate) fn daily_ratio(self) -> Option<f64> {
+        self.max_daily_work_ratio
+            .filter(|ratio| ratio.is_finite())
+            .map(|ratio| ratio.clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn active(self) -> bool {
+        self.max_continuous_work_min.is_some() || self.daily_ratio().is_some()
+    }
+}
+
+/// Soft planning preferences and optional hard feasibility constraints.
 ///
 /// Defaults are starting points, not universal timings. The model is motivated
 /// by research on [short breaks](https://doi.org/10.1371/journal.pone.0272460)
@@ -651,6 +684,7 @@ pub struct HumanExecutionProfile {
     pub recovery_half_life_min: f64,
     pub switch_decay_min: f64,
     pub daily_load_target_ratio: f64,
+    pub hard_constraints: HardHumanConstraints,
 }
 
 impl Default for HumanExecutionProfile {
@@ -662,6 +696,7 @@ impl Default for HumanExecutionProfile {
             recovery_half_life_min: 15.0,
             switch_decay_min: 30.0,
             daily_load_target_ratio: 0.75,
+            hard_constraints: HardHumanConstraints::default(),
         }
     }
 }

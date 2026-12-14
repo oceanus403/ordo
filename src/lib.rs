@@ -7,3 +7,4 @@ pub mod reschedule;
 pub mod scenarios;
 pub mod solver;
 pub mod uncertainty;
+mod workload;

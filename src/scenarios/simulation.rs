@@ -2,9 +2,9 @@
 
 use super::{DAY, blank, deadline, dependency, meeting, task};
 use crate::model::{
-    Calendar, ContextTag, DeadlineKind, DepKind, DurationDist, EnergySlot, Minute, Problem,
-    ProjectId, RecurrenceRule, RecurringActivity, Schedule, ScheduledChunk, ScheduledTask,
-    SplitPolicy, StudyPlan, StudyPlanId, TaskId, TimeWindow,
+    Calendar, ContextTag, DeadlineKind, DepKind, DurationDist, EnergySlot, HardHumanConstraints,
+    Minute, Problem, ProjectId, RecurrenceRule, RecurringActivity, Schedule, ScheduledChunk,
+    ScheduledTask, SplitPolicy, StudyPlan, StudyPlanId, TaskId, TimeWindow,
 };
 use crate::objective::{evaluate, recovery_headroom, recovery_reserve};
 use crate::reschedule::{
@@ -233,6 +233,13 @@ pub struct ExecutionOutcome {
     pub daily_workload_cv: f64,
     pub days_over_80_percent_capacity: usize,
     pub longest_continuous_work: Minute,
+    pub max_planned_continuous_work_min: Minute,
+    pub max_realized_continuous_work_min: Minute,
+    /// Sum over emitted plans; a repeatedly planned stretch is counted each time.
+    pub planned_continuous_violations: usize,
+    pub realized_continuous_violations: usize,
+    pub planned_daily_work_violations: usize,
+    pub realized_daily_work_violations: usize,
     pub cumulative_stability_cost: f64,
     pub history_preserved: bool,
     pub interrupted_days: usize,
@@ -417,6 +424,28 @@ impl Simulation {
             .run(&self.events, Policy::Adaptive)
             .finish(self.problem.horizon_end)
     }
+}
+
+/// Paired StaticFull replays with identical durations and exogenous disruptions.
+/// Both arms are measured against the sustainable policy, but only the second
+/// arm enforces it.
+pub fn study_human_constraints(
+    seed: u64,
+    utilization: f64,
+    config: &ExecutionSimConfig,
+) -> [ExecutionOutcome; 2] {
+    let sim = simulation(seed, utilization, config);
+    let sustainable = HardHumanConstraints::sustainable();
+    [HardHumanConstraints::default(), sustainable].map(|limits| {
+        let mut problem = sim.problem.clone();
+        problem.execution_profile.hard_constraints = limits;
+        let mut replay = Replay::new(problem, &sim.actual, sim.urgent_start);
+        replay.diagnostics = sustainable;
+        replay.features.timed_refinement = false;
+        replay
+            .run(&sim.events, Policy::Adaptive)
+            .finish(sim.problem.horizon_end)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -825,6 +854,8 @@ struct Replay<'a> {
     repair_needed: bool,
     features: AdaptiveFeatures,
     outcome: ExecutionOutcome,
+    diagnostics: HardHumanConstraints,
+    executed_work: Vec<crate::workload::Work>,
 }
 
 impl<'a> Replay<'a> {
@@ -842,6 +873,8 @@ impl<'a> Replay<'a> {
                     })
                     .collect(),
             },
+            diagnostics: problem.execution_profile.hard_constraints,
+            executed_work: Vec::new(),
             problem,
             cutoff,
             actual,
@@ -866,10 +899,12 @@ impl<'a> Replay<'a> {
         self.repair_needed = false;
         self.plan_bias = self.bias;
         let mut remaining = self.problem.clone();
-        remaining.horizon_start = now;
-        remaining
-            .calendar
-            .block_window(TimeWindow { start: 0, end: now });
+        if !remaining.execution_profile.hard_constraints.active() {
+            remaining.horizon_start = now;
+            remaining
+                .calendar
+                .block_window(TimeWindow { start: 0, end: now });
+        }
         remaining.tasks.retain(|t| {
             (t.id.0 < self.urgent_start || t.release <= now) && self.completions[t.id.0].is_none()
         });
@@ -1049,6 +1084,15 @@ impl<'a> Replay<'a> {
                 .iter()
                 .flat_map(|p| &p.chunks)
                 .all(|c| c.start >= now);
+            let mut planned = self.problem.clone();
+            planned.execution_profile.hard_constraints = self.diagnostics;
+            let audit = super::inspection::inspect(&planned, &schedule).structure;
+            self.outcome.max_planned_continuous_work_min = self
+                .outcome
+                .max_planned_continuous_work_min
+                .max(audit.max_continuous_work_min);
+            self.outcome.planned_continuous_violations += audit.continuous_work_violations;
+            self.outcome.planned_daily_work_violations += audit.daily_work_violations;
             self.plan = schedule;
         } else {
             self.outcome.infeasible_replans += 1;
@@ -1070,6 +1114,20 @@ impl<'a> Replay<'a> {
             .flat_map(|p| p.chunks.iter().map(move |c| (c.start, c.end, p.task_id)))
             .collect::<Vec<_>>();
         chunks.sort_unstable();
+        let limits = self.problem.execution_profile.hard_constraints;
+        let fixed_plan: Vec<_> = if limits.max_continuous_work_min.is_some() {
+            chunks
+                .iter()
+                .filter(|&&(start, end, id)| {
+                    from <= start
+                        && start < end
+                        && crate::workload::exempt(&self.problem.tasks[id.0])
+                })
+                .map(|&(start, end, _)| (start, end, true))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut previous_end = from;
         let mut last_planned_end = vec![0; self.actual.len()];
         for &(_, end, id) in &chunks {
@@ -1117,15 +1175,48 @@ impl<'a> Replay<'a> {
                 };
                 end = to.min(next_start).min(window.end).min(chunk_limit).max(end);
             }
-            let used = (end - start).min(self.actual[i] - prior);
+            let fixed = crate::workload::exempt(task);
+            let windows = if limits.active() && !fixed {
+                let future = fixed_plan.partition_point(|&(at, _, _)| at < end);
+                let mut workload = self.executed_work.clone();
+                workload.extend_from_slice(&fixed_plan[future..]);
+                crate::workload::slots(
+                    &self.problem,
+                    &self.problem.calendar,
+                    &workload,
+                    TimeWindow { start, end },
+                    1,
+                    false,
+                )
+                .availability()
+                .to_vec()
+            } else {
+                vec![TimeWindow { start, end }]
+            };
+            let mut used = 0;
+            let mut finish = start;
+            for window in windows {
+                let minutes = (window.end - window.start).min(self.actual[i] - prior - used);
+                if minutes <= 0 {
+                    break;
+                }
+                finish = window.start + minutes;
+                self.outcome.history_preserved &= window.start >= previous_end;
+                previous_end = finish;
+                self.history.tasks[i].chunks.push(ScheduledChunk {
+                    start: window.start,
+                    end: finish,
+                });
+                self.executed_work.push((window.start, finish, fixed));
+                used += minutes;
+            }
+            self.repair_needed |= used < (end - start).min(self.actual[i] - prior);
+            if used == 0 {
+                continue;
+            }
             if adaptive && prior == 0 && task.fixed_start.is_none() {
                 self.bias_at_start[i] = Some(self.plan_bias);
             }
-            let finish = start + used;
-            self.outcome.history_preserved &= start >= previous_end;
-            previous_end = finish;
-            let past = &mut self.history.tasks[i].chunks;
-            past.push(ScheduledChunk { start, end: finish });
             self.progress[i] += used;
             if self.actual[i] > estimate && prior < estimate && self.progress[i] >= estimate {
                 self.outcome.observed_overruns += 1;
@@ -1276,6 +1367,7 @@ impl<'a> Replay<'a> {
         self.outcome.on_time_tasks = on_time;
         let mut executed = self.problem;
         executed.horizon_end = censor;
+        executed.execution_profile.hard_constraints = self.diagnostics;
         for t in &mut executed.tasks {
             t.duration = DurationDist::Deterministic(self.actual[t.id.0]);
         }
@@ -1296,6 +1388,9 @@ impl<'a> Replay<'a> {
         self.outcome.daily_workload_cv = s.daily_cv;
         self.outcome.days_over_80_percent_capacity = s.high_capacity_days;
         self.outcome.longest_continuous_work = s.longest_work;
+        self.outcome.max_realized_continuous_work_min = s.max_continuous_work_min;
+        self.outcome.realized_continuous_violations = s.continuous_work_violations;
+        self.outcome.realized_daily_work_violations = s.daily_work_violations;
         self.outcome
     }
 }
@@ -1303,6 +1398,46 @@ impl<'a> Replay<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_paces_an_overrun_before_upcoming_fixed_work() {
+        let mut problem = generate_unseen_workload(101, 1, 0.65);
+        problem.tasks.truncate(2);
+        problem.dependencies.clear();
+        let start = AFTERNOON;
+        for (task, duration) in problem.tasks.iter_mut().zip([90, 30]) {
+            task.duration = DurationDist::Deterministic(duration);
+        }
+        problem.tasks[0].fixed_start = None;
+        problem.tasks[0].split = SplitPolicy::NonPreemptible;
+        problem.tasks[1].fixed_start = Some(start + 110);
+        let mut plan = Schedule::default();
+        for (i, (s, e)) in [(start, start + 90), (start + 110, start + 140)]
+            .into_iter()
+            .enumerate()
+        {
+            plan.tasks.push(ScheduledTask {
+                task_id: TaskId(i),
+                chunks: vec![ScheduledChunk { start: s, end: e }],
+            });
+        }
+        for (enforce, expected_work, violations) in [(false, 110, 1), (true, 95, 0)] {
+            let mut problem = problem.clone();
+            let limits = HardHumanConstraints::sustainable();
+            if enforce {
+                problem.execution_profile.hard_constraints = limits;
+            }
+            let mut replay = Replay::new(problem, &[120, 30], 2);
+            replay.plan = plan.clone();
+            replay.diagnostics = limits;
+            replay.execute(start, END, &mut None, true);
+            assert_eq!(replay.progress, [expected_work, 30]);
+            assert_eq!(
+                replay.finish(DAY).realized_continuous_violations,
+                violations
+            );
+        }
+    }
 
     #[test]
     fn recovery_prefers_a_break_without_giving_up_on_time_work() {

@@ -41,6 +41,16 @@ Ordo scores four human-execution costs:
 
 [`ObjectiveWeights::calibrate`](src/objective.rs) scales objectives using the problem's available time, work and cognitive demand, deadline density and slack, context diversity, study spacing, and duration uncertainty. Use `SolverConfig::for_problem(&problem)` to start with calibrated weights, then override individual weights if needed.
 
+For opt-in hard limits, set `problem.execution_profile.hard_constraints` to a [`HardHumanConstraints`](src/model.rs) value. By default, neither cap is set and the minimum recovery gap is zero.
+
+| Setting | Meaning | `HardHumanConstraints::sustainable()` |
+|---|---|---:|
+| `max_continuous_work_min` | Maximum work minutes accumulated without a qualifying recovery gap | 120 min |
+| `min_recovery_break_min` | Minimum idle time that resets a work stretch | 15 min |
+| `max_daily_work_ratio` | Maximum fraction of available calendar minutes that movable work may use on each day | 85% |
+
+[`src/workload.rs`](src/workload.rs) contains the shared workload accounting and slot construction. Gaps shorter than the required break do not reset the stretch. Fixed and locked work counts toward a continuous stretch but cannot cause a violation on its own; it is excluded from the daily quota. The native placer and right-shift repair seek placements with enough recovery time and remaining daily capacity. Excess minutes count as hard objective violations. Replay applies the limits to actual work, including overruns, and carries work that does not fit into replanning. The standalone HiGHS model does not encode these limits.
+
 ## Run
 
 Building HiGHS from source requires CMake, a C++ compiler, and libclang for Rust bindings. Set `LIBCLANG_PATH` if libclang is not installed in a standard location.
@@ -227,3 +237,20 @@ The paired policy comparison adds four fresh workloads: seed 10037 at 44% utiliz
 | Fresh out-of-sample | StateAdaptive | 151/318 | 1,556,968 | 270 | .265 | 200 |
 
 **StaticFull remains the default AdaptiveOrdo replay policy.** It had lower weighted tardiness in all three cohorts and more on-time completions in both out-of-sample cohorts than StateAdaptive. StateAdaptive improved on Legacy's deadline outcomes in every cohort and shortened the longest fresh stretch by 72 minutes versus StaticFull, but produced more splits on both out-of-sample cohorts and lengthened the longest held-out stretch. It remains available for paired evaluation through `--factorial`.
+
+### Sustainable workload: planned vs. realized
+
+```sh
+cargo run --release --bin ordo-bench -- --sustainable
+```
+
+This comparison uses StaticFull in both arms, with paired 12-day disruptions on the six original and four fresh out-of-sample workloads. Both arms are measured against the sustainable thresholds, but only Sustainable enforces them. Planned maxima span all emitted plans; a violation carried across replans can be counted more than once. Realized metrics come from executed history. Maxima are per cohort; counts and tardiness are pooled.
+
+| Cohort | StaticFull configuration | Planned / realized max (min) | Planned / realized continuous violations | Planned / realized daily-cap violations | On time | Weighted tardiness | Pathological split episodes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Original | Unconstrained | 285 / 279 | 1,309 / 64 | 291 / 6 | 230/461 | 1,604,719 | 453 |
+| Original | Sustainable | 120 / 120 | 0 / 0 | 0 / 0 | 235/461 | 1,921,959 | 409 |
+| Fresh out-of-sample | Unconstrained | 285 / 274 | 1,044 / 37 | 267 / 2 | 171/318 | 1,468,477 | 215 |
+| Fresh out-of-sample | Sustainable | 120 / 120 | 0 / 0 | 0 / 0 | 132/318 | 2,439,686 | 212 |
+
+The unconstrained planner already produced stretches of up to 285 minutes, so overruns were not the sole cause of marathon work. Overruns could also create violations absent from the plan by consuming a scheduled break. The sustainable preset eliminated continuous-work and daily-cap violations in both plans and replay and reduced pathological split episodes in both cohorts. The trade-off was about **20% higher weighted tardiness** on the original workloads despite five more on-time completions, and **66% higher weighted tardiness** with 39 fewer on-time completions on the fresh workloads. StaticFull remains the default with the hard limits disabled.

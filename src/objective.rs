@@ -369,6 +369,15 @@ pub fn evaluate(
         }
         latest_end = Some(latest_end.map_or(end, |previous_end| previous_end.max(end)));
     }
+    let limits = problem.execution_profile.hard_constraints;
+    if limits.active() {
+        let work: Vec<_> = timeline
+            .iter()
+            .map(|&(s, e, i)| (s, e, crate::workload::exempt(&problem.tasks[i])))
+            .collect();
+        let audit = crate::workload::audit(problem, limits, &work);
+        result.hard_violations += audit.continuous_excess as f64 + audit.daily_excess as f64;
+    }
     human_execution(problem, &timeline, &mut result);
 
     result.study_spacing_loss = study_spacing(problem, &times);
