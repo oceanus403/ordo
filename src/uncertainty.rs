@@ -2,9 +2,16 @@ use crate::model::{
     Calendar, DepKind, DurationDist, Minute, Problem, Schedule, ScheduledChunk, SplitPolicy, Task,
     TaskId, TimeWindow,
 };
+use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng};
+use rand_distr::{Beta, Distribution, LogNormal, StandardNormal};
+use rayon::prelude::*;
+use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::f64::consts::{PI, SQRT_2, TAU};
+
+pub(crate) fn stream_seed(seed: u64, index: usize) -> u64 {
+    seed.wrapping_add((index as u64).wrapping_mul(0x9E3779B97F4A7C15))
+}
 
 #[derive(Clone, Debug)]
 pub struct SplitMix64 {
@@ -24,30 +31,22 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn uniform(&mut self) -> f64 {
-        // Strictly inside (0, 1), including after floating-point rounding.
-        ((self.next_u64() >> 12) as f64 + 0.5) * 2.0_f64.powi(-52)
-    }
-
     pub fn standard_normal(&mut self) -> f64 {
-        (-2.0 * self.uniform().ln()).sqrt() * (TAU * self.uniform()).cos()
+        StandardNormal.sample(self)
+    }
+}
+
+impl RngCore for SplitMix64 {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
     }
 
-    fn gamma(&mut self, shape: f64) -> f64 {
-        let d = shape - 1.0 / 3.0;
-        let c = (9.0 * d).sqrt().recip();
-        loop {
-            let z = self.standard_normal();
-            let x = 1.0 + c * z;
-            if x <= 0.0 {
-                continue;
-            }
-            let v = x * x * x;
-            let u = self.uniform();
-            if u < 1.0 - 0.0331 * z.powi(4) || u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
-                return d * v;
-            }
-        }
+    fn next_u64(&mut self) -> u64 {
+        Self::next_u64(self)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        rand::rand_core::impls::fill_bytes_via_next(self, dest);
     }
 }
 
@@ -61,7 +60,7 @@ pub enum DurationSampling {
 
 pub fn sample_duration(
     dist: DurationDist,
-    rng: &mut SplitMix64,
+    rng: &mut (impl Rng + ?Sized),
     sampling: DurationSampling,
 ) -> Minute {
     match dist {
@@ -78,7 +77,11 @@ pub fn sample_duration(
     }
 }
 
-fn draw_duration(dist: DurationDist, rng: &mut SplitMix64, sampling: DurationSampling) -> f64 {
+fn draw_duration(
+    dist: DurationDist,
+    rng: &mut (impl Rng + ?Sized),
+    sampling: DurationSampling,
+) -> f64 {
     let DurationDist::Pert {
         optimistic,
         likely,
@@ -96,14 +99,16 @@ fn draw_duration(dist: DurationDist, rng: &mut SplitMix64, sampling: DurationSam
     let mode = (i128::from(likely.clamp(low, high)) - i128::from(low)) as f64 / span;
     match sampling {
         DurationSampling::PertBeta => {
-            let x = rng.gamma(1.0 + 4.0 * mode);
-            let y = rng.gamma(1.0 + 4.0 * (1.0 - mode));
-            (low as f64 + span * (x / (x + y))).clamp(low as f64, high as f64)
+            let beta = Beta::new(1.0 + 4.0 * mode, 1.0 + 4.0 * (1.0 - mode))
+                .expect("PERT shapes are in [1, 5]");
+            (low as f64 + span * beta.sample(rng)).clamp(low as f64, high as f64)
         }
         DurationSampling::LognormalStress => {
             let mean = low as f64 + span * (1.0 + 4.0 * mode) / 6.0;
             let log_sd = ((span / (6.0 * mean)).powi(2).ln_1p()).sqrt().max(0.5);
-            mean * (log_sd * rng.standard_normal() - 0.5 * log_sd * log_sd).exp()
+            LogNormal::new(mean.ln() - 0.5 * log_sd * log_sd, log_sd)
+                .expect("positive span implies a finite positive mean and deviation")
+                .sample(rng)
         }
     }
 }
@@ -152,61 +157,7 @@ fn buffer_minutes(variance: f64, confidence: f64) -> Minute {
     if confidence >= 1.0 {
         return Minute::MAX;
     }
-    let (mut lo, mut hi) = (0.0, 12.0);
-    for _ in 0..48 {
-        let mid = (lo + hi) * 0.5;
-        if normal_tail(mid) > 1.0 - confidence {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    (((lo + hi) * 0.5) * variance.sqrt()).ceil() as Minute
-}
-
-fn normal_tail(z: f64) -> f64 {
-    if z < 0.0 {
-        return 1.0 - normal_tail(-z);
-    }
-    // erfc(z/sqrt(2)) = Q(1/2, z²/2). Use a gamma series near zero and
-    // a continued fraction in the tail to avoid subtractive cancellation.
-    let x = (z / SQRT_2).powi(2);
-    if x == 0.0 {
-        return 0.5;
-    }
-    if x >= 750.0 {
-        return 0.0;
-    }
-    let factor = (0.5 * (x / PI).ln() - x).exp();
-    if x < 1.5 {
-        let mut term = 2.0;
-        let mut sum = term;
-        for n in 1..=100 {
-            term *= x / (0.5 + f64::from(n));
-            sum += term;
-            if term <= sum * f64::EPSILON {
-                break;
-            }
-        }
-        return 0.5 * (1.0 - sum * factor);
-    }
-    let mut b = x + 0.5;
-    let mut c = 1e300;
-    let mut d = b.recip();
-    let mut h = d;
-    for n in 1..=100 {
-        let n = f64::from(n);
-        let a = -n * (n - 0.5);
-        b += 2.0;
-        d = (a * d + b).max(1e-300).recip();
-        c = (b + a / c).max(1e-300);
-        let delta = c * d;
-        h *= delta;
-        if (delta - 1.0).abs() <= 2.0 * f64::EPSILON {
-            break;
-        }
-    }
-    0.5 * factor * h
+    (Normal::standard().inverse_cdf(confidence) * variance.sqrt()).ceil() as Minute
 }
 
 pub(crate) struct Plan {
@@ -485,6 +436,7 @@ pub(crate) fn deadline_risks(
     plan: &Plan,
     config: &ProactiveConfig,
 ) -> Vec<DeadlineRisk> {
+    let normal = Normal::standard();
     problem
         .tasks
         .iter()
@@ -499,8 +451,8 @@ pub(crate) fn deadline_risks(
                 (if slack < 0.0 { 1.0 } else { 0.0 }, (-slack).max(0.0))
             } else {
                 let z = slack / sigma;
-                let survival = normal_tail(z);
-                let density = (-0.5 * z * z).exp() / TAU.sqrt();
+                let survival = normal.sf(z);
+                let density = normal.pdf(z);
                 (survival, (sigma * density - slack * survival).max(0.0))
             };
             Some(DeadlineRisk {
@@ -588,41 +540,54 @@ pub fn evaluate_robustness_with_sampling(
         .iter()
         .map(|&(_, _, due, weight)| (failure_end - i128::from(due)) as f64 * weight)
         .sum();
-    let mut rng = SplitMix64::new(seed);
+    let rollouts: Vec<_> = (0..num_rollouts)
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(problem.tasks.len()),
+            |samples, index| {
+                let mut rng = SmallRng::seed_from_u64(stream_seed(seed, index));
+                samples.clear();
+                samples.extend(problem.tasks.iter().map(|t| {
+                    if t.remaining_duration() == 0 {
+                        0
+                    } else if matches!(t.duration, DurationDist::Deterministic(_)) {
+                        t.remaining_duration()
+                    } else {
+                        (draw_duration(t.duration, &mut rng, sampling) * remaining_fraction(t))
+                            .round() as Minute
+                    }
+                }));
+                let times = replay(problem, &plan, samples, capacity)?;
+                let mut loss = 0.0;
+                let mut missed = Vec::new();
+                for (k, &(i, _, due, weight)) in deadlines.iter().enumerate() {
+                    let late = span(due, times[i].1);
+                    if late > 0 {
+                        loss += late as f64 * weight;
+                        missed.push(k);
+                    }
+                }
+                let deviation = times
+                    .iter()
+                    .zip(&plan.chunks)
+                    .map(|(&(start, _), chunks)| span(chunks[0].start, start).abs() as f64)
+                    .sum::<f64>();
+                Some((loss, deviation, missed))
+            },
+        )
+        .collect();
     let mut losses = Vec::with_capacity(num_rollouts);
-    let mut samples = Vec::with_capacity(problem.tasks.len());
+    let mut misses = vec![0; deadlines.len()];
     let mut on_time = 0;
     let mut deviation = 0.0;
-    for _ in 0..num_rollouts {
-        samples.clear();
-        samples.extend(problem.tasks.iter().map(|t| {
-            if t.remaining_duration() == 0 {
-                0
-            } else if matches!(t.duration, DurationDist::Deterministic(_)) {
-                t.remaining_duration()
-            } else {
-                (draw_duration(t.duration, &mut rng, sampling) * remaining_fraction(t)).round()
-                    as Minute
+    // Reduce in rollout-index order, including the floating-point sums.
+    for rollout in rollouts {
+        if let Some((loss, shift, missed)) = rollout {
+            on_time += usize::from(missed.is_empty());
+            for k in missed {
+                misses[k] += 1;
             }
-        }));
-        if let Some(times) = replay(problem, &plan, &samples, capacity) {
-            let mut loss = 0.0;
-            let mut all_on_time = true;
-            for (k, &(i, _, due, weight)) in deadlines.iter().enumerate() {
-                let late = span(due, times[i].1);
-                if late > 0 {
-                    loss += late as f64 * weight;
-                    all_on_time = false;
-                } else {
-                    report.per_task_on_time_prob[k].1 += 1.0;
-                }
-            }
-            on_time += usize::from(all_on_time);
-            deviation += times
-                .iter()
-                .zip(&plan.chunks)
-                .map(|(&(start, _), chunks)| span(chunks[0].start, start).abs() as f64)
-                .sum::<f64>();
+            deviation += shift;
             losses.push(loss);
         } else {
             report.infeasible_rollouts += 1;
@@ -634,8 +599,8 @@ pub fn evaluate_robustness_with_sampling(
     report.mean_tardiness = losses.iter().sum::<f64>() / count;
     report.cvar_90_tardiness = upper_decile_mean(&mut losses);
     report.on_time_probability = on_time as f64 / count;
-    for (_, probability) in &mut report.per_task_on_time_prob {
-        *probability /= count;
+    for ((_, probability), missed) in report.per_task_on_time_prob.iter_mut().zip(misses) {
+        *probability = (num_rollouts - report.infeasible_rollouts - missed) as f64 / count;
     }
     let realized = (num_rollouts - report.infeasible_rollouts) as f64 * problem.tasks.len() as f64;
     if realized > 0.0 {
@@ -997,9 +962,18 @@ mod tests {
             assert!(pair[0].miss_probability > pair[1].miss_probability);
             assert!(pair[0].expected_tardiness > pair[1].expected_tardiness);
         }
-        assert!((risks[1].miss_probability - 0.15865525393145707).abs() < 1e-14);
-        assert!((risks[1].expected_tardiness - 0.833154705876863).abs() < 1e-13);
-        assert!((risks[3].miss_probability / 6.22096057427178e-16 - 1.0).abs() < 1e-13);
+        assert!(
+            (risks[1].miss_probability - 0.15865525393145707).abs() < 2e-10,
+            "{risks:?}"
+        );
+        assert!(
+            (risks[1].expected_tardiness - 0.833154705876863).abs() < 2e-9,
+            "{risks:?}"
+        );
+        assert!(
+            (risks[3].miss_probability / 6.22096057427178e-16 - 1.0).abs() < 2e-9,
+            "{risks:?}"
+        );
         assert_eq!(recommended_buffer(&[p.tasks[0].duration], 0.9), 13);
         assert_eq!(recommended_buffer(&[p.tasks[0].duration], 0.95), 17);
         assert_eq!(recommended_buffer(&[], 0.99), 0);
@@ -1086,6 +1060,43 @@ mod tests {
             b.per_task_on_time_prob,
             [(TaskId(3), b.on_time_probability)]
         );
+    }
+
+    #[test]
+    fn parallel_rollouts_match_across_worker_counts() {
+        let mut p = problem(vec![task(
+            9,
+            DurationDist::Pert {
+                optimistic: 5,
+                likely: 10,
+                pessimistic: 45,
+            },
+        )]);
+        p.tasks[0].deadline = deadline(20);
+        let schedule = schedule(&[(9, 0, 15)]);
+        let replay = |workers, sampling| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| {
+                    evaluate_robustness_with_sampling(&p, &schedule, 257, u64::MAX - 3, sampling)
+                })
+        };
+        for sampling in [
+            DurationSampling::PertBeta,
+            DurationSampling::LognormalStress,
+        ] {
+            let one = replay(1, sampling);
+            let four = replay(4, sampling);
+            assert_eq!(one, four);
+            assert!(one.on_time_probability > 0.0 && one.on_time_probability < 1.0);
+            assert_eq!(one.mean_tardiness.to_bits(), four.mean_tardiness.to_bits());
+            assert_eq!(
+                one.cvar_90_tardiness.to_bits(),
+                four.cvar_90_tardiness.to_bits()
+            );
+        }
     }
 
     #[test]

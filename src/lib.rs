@@ -1,3 +1,4 @@
+pub mod baselines;
 pub mod milp;
 pub mod model;
 pub mod objective;

@@ -1,18 +1,25 @@
-use ordo::milp::{MilpConfig, solve_milp};
-use ordo::model::{Problem, Schedule};
-use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
+use ordo::baselines::{
+    BaselineResult, MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing,
+    solve_tabu_search,
+};
+use ordo::milp::{MilpConfig, solve_milp, solve_milp_window};
+use ordo::model::{Problem, SplitPolicy};
+use ordo::objective::{ObjectiveVector, ObjectiveWeights};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::{
-    BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, benchmark_config,
-    high_uncertainty_fat_tail, infeasible_cycle_and_overload, large_scale_month,
-    multi_project_workweek, replay_disruptions, rolling_horizon_disruptions,
-    tight_zero_slack_bottleneck, uncertainty_config, university_study_plan,
+    BENCHMARK_SEED, FAT_TAIL_ROLLOUTS, adaptive_benchmark_policy, high_uncertainty_fat_tail,
+    infeasible_cycle_and_overload, large_scale_month, multi_project_workweek, replay_disruptions,
+    rolling_horizon_disruptions, tight_zero_slack_bottleneck, uncertainty_config,
+    university_study_plan,
 };
-use ordo::solver::{SolveResult, SolverConfig, solve, solve_edf, solve_msf, solve_wspt};
+use ordo::solver::{SolverConfig, solve, solve_edf};
 use ordo::uncertainty::{DurationSampling, evaluate_robustness_with_sampling};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const BUDGET_MS: u64 = 400;
+const ITERATION_CAP: usize = 10_000;
 
 fn score(objective: &ObjectiveVector, weights: &ObjectiveWeights) -> String {
     format!(
@@ -22,54 +29,155 @@ fn score(objective: &ObjectiveVector, weights: &ObjectiveWeights) -> String {
     )
 }
 
-fn baseline(
-    problem: &Problem,
-    weights: &ObjectiveWeights,
-    solve: fn(&Problem) -> Result<Schedule, Conflict>,
-) -> String {
-    let start = Instant::now();
-    let result = solve(problem);
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-    let outcome = match result {
-        Ok(schedule) => score(&evaluate(problem, &schedule, None), weights),
-        Err(_) => "infeasible".into(),
+fn meta_result(result: Result<BaselineResult, Conflict>, weights: &ObjectiveWeights) -> String {
+    match result {
+        Ok(result) => format!(
+            "{} ({} ms; {} evals)",
+            score(&result.objective, weights),
+            result.elapsed_ms,
+            result.evaluations
+        ),
+        Err(error) => error.message,
+    }
+}
+
+fn milp_result(problem: &Problem, weights: ObjectiveWeights) -> String {
+    let started = Instant::now();
+    let cap = Duration::from_millis(BUDGET_MS);
+    let free: Vec<_> = problem
+        .tasks
+        .iter()
+        .filter(|t| t.split == SplitPolicy::NonPreemptible)
+        .map(|t| t.id)
+        .collect();
+    let restricted = free.len() != problem.tasks.len();
+    let config = |time: Duration| MilpConfig {
+        time_limit_secs: time.as_secs_f64(),
+        weights,
+        baseline: None,
     };
-    format!("{outcome} ({elapsed_ms:.2} ms)")
+    let result = if restricted {
+        solve_edf(problem).and_then(|seed| {
+            solve_milp_window(
+                problem,
+                &seed,
+                &free,
+                &config(cap.saturating_sub(started.elapsed())),
+            )
+        })
+    } else {
+        solve_milp(problem, &config(cap.saturating_sub(started.elapsed())))
+    };
+    let scope = if restricted { ", fixed splits" } else { "" };
+    match result {
+        Ok(result) => {
+            let value = result
+                .objective
+                .map_or_else(|| "—".into(), |obj| score(&obj, &weights));
+            format!(
+                "{value} ({} ms; {:?}{scope})",
+                started.elapsed().as_millis(),
+                result.status
+            )
+        }
+        Err(error) => format!("{}{scope}", error.message),
+    }
 }
 
-fn schedule_row(
-    name: &str,
-    problem: &Problem,
-    result: &SolveResult,
-    weights: &ObjectiveWeights,
-    notes: &str,
-) {
-    let edf = baseline(problem, weights, solve_edf);
-    let wspt = baseline(problem, weights, solve_wspt);
-    let msf = baseline(problem, weights, solve_msf);
-    let ordo = score(&result.objective, weights);
+fn run_head_to_head() -> Result<(), String> {
+    let config = SolverConfig {
+        seed: BENCHMARK_SEED,
+        time_budget_ms: Some(BUDGET_MS),
+        iterations: ITERATION_CAP,
+        ..SolverConfig::default()
+    };
+    let weights = config.weights;
+    let baseline = MetaheuristicConfig {
+        iterations: ITERATION_CAP,
+        time_budget_ms: Some(BUDGET_MS),
+        seed: BENCHMARK_SEED,
+        weights,
+        baseline: None,
+    };
+    println!("### Scheduling quality and runtime");
+    println!();
     println!(
-        "| {name} | {} | {edf} | {wspt} | {msf} | {ordo} | {} | {} | {notes} |",
-        problem.tasks.len(),
-        result.pareto_front.len(),
-        result.stats.elapsed_ms
+        "| Scenario | Tasks | Ordo | HiGHS MILP | Tabu Search | Simulated Annealing | Genetic Algorithm |"
     );
-}
-
-fn run() -> Result<(), String> {
-    println!(
-        "| Scenario | Tasks | EDF scalar / WT | WSPT scalar / WT | MSF scalar / WT | Ordo scalar / WT | Pareto | Ordo ms | Evaluation |"
-    );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    println!("|---|---:|---|---|---|---|---|");
     for (name, problem) in [
         ("Multi-project workweek", multi_project_workweek()),
         ("University study plan", university_study_plan()),
         ("Tight zero-slack bottleneck", tight_zero_slack_bottleneck()),
         ("Large-scale month", large_scale_month()),
     ] {
-        let config = benchmark_config(problem.tasks.len());
-        let result = solve(&problem, &config).map_err(|err| format!("{name}: {err:?}"))?;
-        schedule_row(name, &problem, &result, &config.weights, "—");
+        let ordo = solve(&problem, &config).map_err(|err| format!("{name}: {err:?}"))?;
+        let highs = milp_result(&problem, weights);
+        let tabu = meta_result(solve_tabu_search(&problem, &baseline), &weights);
+        let annealing = meta_result(solve_simulated_annealing(&problem, &baseline), &weights);
+        let genetic = meta_result(solve_genetic_algorithm(&problem, &baseline), &weights);
+        println!(
+            "| {name} | {} | {} ({} ms; Pareto {}) | {highs} | {tabu} | {annealing} | {genetic} |",
+            problem.tasks.len(),
+            score(&ordo.objective, &weights),
+            ordo.stats.elapsed_ms,
+            ordo.pareto_front.len(),
+        );
+    }
+    println!();
+    println!(
+        "Cells report full Ordo scalar / weighted tardiness (lower is better). Each method has a {BUDGET_MS} ms wall-clock budget; parallel methods may use multiple cores. HiGHS proof status refers to its linear objective. On split-task fixtures it optimizes only contiguous tasks with EDF split placements pinned; EDF seed time counts toward its budget."
+    );
+    Ok(())
+}
+
+fn run_specialized() -> Result<(), String> {
+    println!();
+    println!("### Uncertainty, dynamic repair, and conflicts");
+    println!();
+    println!("| Scenario | Policy / case | Runtime (ms) | Result |");
+    println!("|---|---|---:|---|");
+    let risk = high_uncertainty_fat_tail();
+    for (name, aware) in [("Risk off", false), ("Risk on", true)] {
+        let result = solve(&risk, &uncertainty_config(aware))
+            .map_err(|err| format!("Fat tail ({name}): {err:?}"))?;
+        let replay = evaluate_robustness_with_sampling(
+            &risk,
+            &result.schedule,
+            FAT_TAIL_ROLLOUTS,
+            BENCHMARK_SEED,
+            DurationSampling::LognormalStress,
+        );
+        println!(
+            "| High uncertainty / fat tail | {name} | {} | {FAT_TAIL_ROLLOUTS} draws; {:.1}% on-time; {:.1} CVaR-90; {} infeasible draws |",
+            result.stats.elapsed_ms,
+            replay.on_time_probability * 100.0,
+            replay.cvar_90_tardiness,
+            replay.infeasible_rollouts,
+        );
+    }
+    let rolling = rolling_horizon_disruptions();
+    let weights = ObjectiveWeights::default();
+    for (name, policy) in [
+        ("Right shift only", ReschedulePolicy::RightShiftOnly),
+        ("Adaptive Ordo", adaptive_benchmark_policy()),
+    ] {
+        let start = Instant::now();
+        let result = replay_disruptions(&rolling, policy, &weights, BENCHMARK_SEED)
+            .map_err(|err| format!("Rolling horizon ({name}): {err:?}"))?;
+        println!(
+            "| Rolling horizon disruptions | {name} | {} | Cumulative tardiness {:.1}; stability {:.1}; {}/{} feasible checkpoints; history {} |",
+            start.elapsed().as_millis(),
+            result.cumulative_tardiness,
+            result.cumulative_stability,
+            result.feasible_checkpoints,
+            rolling.checkpoints.len(),
+            if result.history_preserved {
+                "preserved"
+            } else {
+                "changed"
+            },
+        );
     }
     let (cycle, overload) = infeasible_cycle_and_overload();
     for (name, problem) in [
@@ -83,123 +191,19 @@ fn run() -> Result<(), String> {
         let ids = conflict
             .involved_tasks
             .iter()
-            .map(|id| id.0.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .map(|id| id.0)
+            .collect::<Vec<_>>();
         println!(
-            "| {name} | {} | — | — | — | conflict | — | {} | {}: [{ids}] |",
-            problem.tasks.len(),
+            "| {name} | Ordo | {} | {}: {ids:?} |",
             start.elapsed().as_millis(),
             conflict.message
         );
     }
-    let risk = high_uncertainty_fat_tail();
-    let aware = uncertainty_config(true);
-    let deterministic = solve(&risk, &uncertainty_config(false))
-        .map_err(|err| format!("Fat tail (risk off): {err:?}"))?;
-    let result = solve(&risk, &aware).map_err(|err| format!("Fat tail (risk on): {err:?}"))?;
-    let replay = |schedule| {
-        evaluate_robustness_with_sampling(
-            &risk,
-            schedule,
-            FAT_TAIL_ROLLOUTS,
-            BENCHMARK_SEED,
-            DurationSampling::LognormalStress,
-        )
-    };
-    let (off, on) = (replay(&deterministic.schedule), replay(&result.schedule));
-    schedule_row(
-        "High uncertainty / fat tail",
-        &risk,
-        &result,
-        &aware.weights,
-        &format!(
-            "{FAT_TAIL_ROLLOUTS} draws; on-time / CVaR-90: risk off {:.1}% / {:.1}; risk on {:.1}% / {:.1}",
-            off.on_time_probability * 100.0,
-            off.cvar_90_tardiness,
-            on.on_time_probability * 100.0,
-            on.cvar_90_tardiness,
-        ),
-    );
-    let rolling = rolling_horizon_disruptions();
-    let weights = ObjectiveWeights::default();
-    let right = replay_disruptions(
-        &rolling,
-        ReschedulePolicy::RightShiftOnly,
-        &weights,
-        BENCHMARK_SEED,
-    )
-    .map_err(|err| format!("Rolling horizon (right shift): {err:?}"))?;
-    let start = Instant::now();
-    let adaptive = replay_disruptions(
-        &rolling,
-        adaptive_benchmark_policy(),
-        &weights,
-        BENCHMARK_SEED,
-    )
-    .map_err(|err| format!("Rolling horizon (adaptive): {err:?}"))?;
-    println!(
-        "| Rolling horizon disruptions | {} | — | — | — | — | — | {} | Cumulative WT / stability: right shift {:.1} / {:.1}; adaptive {:.1} / {:.1}; {}/{} feasible checkpoints, history {} |",
-        rolling.problem.tasks.len(),
-        start.elapsed().as_millis(),
-        right.cumulative_tardiness,
-        right.cumulative_stability,
-        adaptive.cumulative_tardiness,
-        adaptive.cumulative_stability,
-        adaptive.feasible_checkpoints,
-        rolling.checkpoints.len(),
-        if adaptive.history_preserved {
-            "preserved"
-        } else {
-            "changed"
-        }
-    );
-    println!();
-    println!(
-        "WT = weighted tardiness. Timings cover only each solve or the adaptive replay, excluding Monte Carlo."
-    );
-    println!();
-    println!("### HiGHS MILP comparison");
-    println!();
-    println!(
-        "| Scenario | Tasks | Ordo scalar / WT | Ordo ms | HiGHS scalar / WT | HiGHS status | HiGHS ms |"
-    );
-    println!("|---|---:|---:|---:|---:|---|---:|");
-    for (name, problem) in [
-        ("University study plan", university_study_plan()),
-        ("Tight zero-slack bottleneck", tight_zero_slack_bottleneck()),
-    ] {
-        let config = benchmark_config(problem.tasks.len());
-        let ordo = solve(&problem, &config).map_err(|err| format!("{name}: {err:?}"))?;
-        let milp = solve_milp(
-            &problem,
-            &MilpConfig {
-                weights: config.weights,
-                ..MilpConfig::default()
-            },
-        )
-        .map_err(|err| format!("{name} (HiGHS): {err:?}"))?;
-        let milp_score = milp
-            .objective
-            .map_or_else(|| "—".into(), |obj| score(&obj, &config.weights));
-        println!(
-            "| {name} | {} | {} | {} | {milp_score} | {:?} | {} |",
-            problem.tasks.len(),
-            score(&ordo.objective, &config.weights),
-            ordo.stats.elapsed_ms,
-            milp.status,
-            milp.elapsed_ms
-        );
-    }
-    println!();
-    println!(
-        "Both schedules are scored with the full Ordo objective. HiGHS optimality refers only to its deterministic linear model (5 s budget)."
-    );
     Ok(())
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run_head_to_head().and_then(|()| run_specialized()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("ordo-bench: {error}");

@@ -1,3 +1,4 @@
+use crate::milp::{MilpConfig, solve_milp_window};
 use crate::model::{
     Calendar, DeadlineKind, DepKind, Minute, Problem, Schedule, ScheduledChunk, ScheduledTask,
     SplitPolicy, Task, TaskId, TimeWindow,
@@ -5,8 +6,9 @@ use crate::model::{
 use crate::objective::{ObjectiveVector, ObjectiveWeights, ParetoArchive, evaluate};
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
 use crate::uncertainty::{
-    ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, span,
+    ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, span, stream_seed,
 };
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,8 @@ use std::time::{Duration, Instant};
 pub struct SolverConfig {
     pub weights: ObjectiveWeights,
     pub iterations: usize,
+    /// Independent ALNS searches, each with up to `iterations` iterations.
+    pub parallel_restarts: usize,
     pub time_budget_ms: Option<u64>,
     pub seed: u64,
     pub lahc_history_len: usize,
@@ -27,6 +31,7 @@ impl Default for SolverConfig {
         Self {
             weights: ObjectiveWeights::default(),
             iterations: 600,
+            parallel_restarts: 1,
             time_budget_ms: None,
             seed: 0,
             lahc_history_len: 40,
@@ -46,6 +51,8 @@ pub struct SolveStats {
     pub destroy_usage: [usize; 5],
     pub repair_usage: [usize; 4],
     pub exact_refinements: usize,
+    /// Number of HiGHS fix-and-optimize attempts.
+    pub milp_refinements: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +65,7 @@ pub struct SolveResult {
 }
 
 #[derive(Clone, Copy)]
-enum Rule {
+enum Rule<'a> {
     Edf,
     Msf,
     Wspt,
@@ -67,6 +74,7 @@ enum Rule {
     Regret,
     Critical,
     Split,
+    Permutation(&'a [usize]),
 }
 
 type Layout = Vec<Option<ScheduledTask>>;
@@ -307,11 +315,11 @@ impl<'a> Engine<'a> {
         layout: &Layout,
         free: &Calendar,
         b: TimeBounds,
-        rule: Rule,
+        rule: Rule<'_>,
     ) -> Vec<ScheduledTask> {
         let task = &self.problem.tasks[i];
         let dur = task.remaining_duration();
-        let rich = !matches!(rule, Rule::Edf | Rule::Msf | Rule::Wspt | Rule::Atcs);
+        let rich = !rule.earliest();
         let mut starts = vec![
             i128::from(b.es),
             i128::from(b.ls),
@@ -607,7 +615,7 @@ impl<'a> Engine<'a> {
             .sum()
     }
 
-    fn rank(&self, i: usize, layout: &Layout, free: &Calendar, rule: Rule) -> [f64; 3] {
+    fn rank(&self, i: usize, layout: &Layout, free: &Calendar, rule: Rule<'_>) -> [f64; 3] {
         let t = &self.problem.tasks[i];
         let b = self.bounds.bounds[i];
         let due = t.deadline.map_or(b.lf, |d| d.time);
@@ -652,6 +660,7 @@ impl<'a> Engine<'a> {
                 due as f64,
             ],
             Rule::Greedy | Rule::Regret => [due as f64, b.slack() as f64, -t.priority],
+            Rule::Permutation(ranks) => [ranks[i] as f64, 0.0, 0.0],
         }
     }
 
@@ -659,11 +668,11 @@ impl<'a> Engine<'a> {
         &self,
         layout: &mut Layout,
         targets: &[usize],
-        rule: Rule,
+        rule: Rule<'_>,
         weights: &ObjectiveWeights,
         budget: &Budget,
     ) {
-        let early = matches!(rule, Rule::Edf | Rule::Msf | Rule::Wspt | Rule::Atcs);
+        let early = rule.earliest();
         let mut pending: Vec<_> = targets
             .iter()
             .copied()
@@ -747,6 +756,15 @@ impl<'a> Engine<'a> {
         };
         let obj = evaluate(self.problem, &schedule, self.baseline);
         (schedule, obj)
+    }
+}
+
+impl Rule<'_> {
+    fn earliest(self) -> bool {
+        matches!(
+            self,
+            Self::Edf | Self::Msf | Self::Wspt | Self::Atcs | Self::Permutation(_)
+        )
     }
 }
 
@@ -850,20 +868,20 @@ fn valid_placement(t: &Task, free: &Calendar, b: TimeBounds, p: &ScheduledTask) 
     }
 }
 
-struct Budget {
+pub(crate) struct Budget {
     start: Instant,
     time: Option<Duration>,
 }
 
 impl Budget {
-    fn new(ms: Option<u64>) -> Self {
+    pub(crate) fn new(ms: Option<u64>) -> Self {
         Self {
             start: Instant::now(),
             time: ms.map(Duration::from_millis),
         }
     }
 
-    fn expired(&self) -> bool {
+    pub(crate) fn expired(&self) -> bool {
         self.time.is_some_and(|limit| self.start.elapsed() >= limit)
     }
 
@@ -872,7 +890,7 @@ impl Budget {
     }
 }
 
-fn classic(problem: &Problem, rule: Rule) -> Result<Schedule, Conflict> {
+fn classic(problem: &Problem, rule: Rule<'_>) -> Result<Schedule, Conflict> {
     let prop = propagate(problem)?;
     let engine = Engine::new(problem, &prop, None);
     let weights = ObjectiveWeights::default();
@@ -910,6 +928,60 @@ fn no_schedule(problem: &Problem, layout: &Layout) -> Conflict {
         missing = problem.tasks.iter().map(|t| t.id).collect();
     }
     conflict("no feasible complete schedule found", missing)
+}
+
+pub(crate) struct PermutationDecoder<'a> {
+    engine: Engine<'a>,
+    anchors: Layout,
+    weights: &'a ObjectiveWeights,
+    budget: &'a Budget,
+}
+
+impl<'a> PermutationDecoder<'a> {
+    pub(crate) fn new(
+        problem: &'a Problem,
+        propagation: &'a PropagationResult,
+        baseline: Option<&'a Schedule>,
+        weights: &'a ObjectiveWeights,
+        budget: &'a Budget,
+    ) -> Result<Self, Conflict> {
+        let engine = Engine::new(problem, propagation, baseline);
+        let anchors = engine.anchors(weights)?;
+        Ok(Self {
+            engine,
+            anchors,
+            weights,
+            budget,
+        })
+    }
+
+    pub(crate) fn seed_order(&self) -> Vec<usize> {
+        let mut order = movable(&self.engine);
+        order.sort_by(|&i, &j| {
+            let rank = |k| {
+                self.engine
+                    .rank(k, &self.anchors, &self.engine.problem.calendar, Rule::Edf)
+            };
+            cmp_rank(rank(i), rank(j)).then(i.cmp(&j))
+        });
+        order
+    }
+
+    pub(crate) fn decode(&self, order: &[usize]) -> (Schedule, ObjectiveVector) {
+        let mut ranks = vec![0; self.anchors.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            ranks[i] = rank;
+        }
+        let mut layout = self.anchors.clone();
+        self.engine.insert(
+            &mut layout,
+            order,
+            Rule::Permutation(&ranks),
+            self.weights,
+            self.budget,
+        );
+        self.engine.score(&layout)
+    }
 }
 
 struct ExactSearch<'a, 'p> {
@@ -1180,6 +1252,7 @@ fn bottleneck(
     layout: &Layout,
     candidates: &[usize],
     count: usize,
+    prefer_tardy: bool,
 ) -> Vec<usize> {
     let schedule = Schedule {
         tasks: layout.iter().flatten().cloned().collect(),
@@ -1197,13 +1270,23 @@ fn bottleneck(
             let severity = |i: usize| {
                 let task = &engine.problem.tasks[i];
                 let end = times(layout[i].as_ref().expect("pivot is assigned")).1;
-                tardy(task, end) + risks.get(&task.id).copied().unwrap_or(0.0)
+                let late = tardy(task, end);
+                (late, late + risks.get(&task.id).copied().unwrap_or(0.0))
             };
-            severity(a).total_cmp(&severity(b)).then_with(|| {
-                engine.bounds.bounds[b]
-                    .slack()
-                    .cmp(&engine.bounds.bounds[a].slack())
-            })
+            let (late_a, severity_a) = severity(a);
+            let (late_b, severity_b) = severity(b);
+            let tardiness_order = if prefer_tardy {
+                late_a.total_cmp(&late_b)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            tardiness_order
+                .then_with(|| severity_a.total_cmp(&severity_b))
+                .then_with(|| {
+                    engine.bounds.bounds[b]
+                        .slack()
+                        .cmp(&engine.bounds.bounds[a].slack())
+                })
         });
     let Some(pivot) = pivot else {
         return candidates.iter().copied().take(count).collect();
@@ -1258,7 +1341,7 @@ fn destroy(
             ordered.sort_by(|a, b| scores[b].total_cmp(&scores[a]).then(a.cmp(b)));
         }
         3 => {
-            let ranked = bottleneck(engine, layout, eligible, q);
+            let ranked = bottleneck(engine, layout, eligible, q, false);
             let radius = ranked
                 .get(q - 1)
                 .and_then(|&i| layout[i].as_ref())
@@ -1423,6 +1506,7 @@ fn diversified(primary: ObjectiveWeights, iteration: usize) -> ObjectiveWeights 
     weights
 }
 
+#[derive(Clone)]
 struct Candidate {
     layout: Layout,
     schedule: Schedule,
@@ -1478,16 +1562,18 @@ pub(crate) fn solve_with_warm_start(
             best = candidate;
         }
     }
-    for rule in [Rule::Edf, Rule::Msf, Rule::Wspt, Rule::Atcs, Rule::Regret] {
-        if budget.expired() {
-            break;
-        }
-        let mut layout = anchors.clone();
-        engine.insert(&mut layout, &eligible, rule, primary, &budget);
-        let candidate = Candidate::new(&engine, layout);
+    let portfolio: Vec<_> = [Rule::Edf, Rule::Msf, Rule::Wspt, Rule::Atcs, Rule::Regret]
+        .into_par_iter()
+        .map(|rule| {
+            let mut layout = anchors.clone();
+            engine.insert(&mut layout, &eligible, rule, primary, &budget);
+            Candidate::new(&engine, layout)
+        })
+        .collect();
+    for candidate in &portfolio {
         archive.try_insert(candidate.schedule.clone(), candidate.objective);
         if candidate.scalar(primary) < best.scalar(primary) {
-            best = candidate;
+            best = candidate.clone();
         }
     }
     let mut stats = SolveStats {
@@ -1512,7 +1598,7 @@ pub(crate) fn solve_with_warm_start(
             }
         }
     }
-    let mut current = warm_start.map_or_else(
+    let current = warm_start.map_or_else(
         || Candidate::new(&engine, best.layout.clone()),
         |s| {
             let mut layout = engine.layout(s);
@@ -1527,125 +1613,60 @@ pub(crate) fn solve_with_warm_start(
             Candidate::new(&engine, layout)
         },
     );
-    let mut rng = SplitMix64::new(config.seed);
-    let mut destroy_weights = OperatorWeights::<5>::new();
-    let mut repair_weights = OperatorWeights::<4>::new();
-    let mut history =
-        vec![current.objective; config.lahc_history_len.clamp(1, config.iterations.max(1))];
-    let mut exact_attempts = 0;
-    for iteration in 0..config.iterations {
-        if eligible.is_empty() || budget.expired() {
-            break;
-        }
-        let weights = diversified(*primary, iteration);
-        let d = destroy_weights.sample(&mut rng);
-        let r = repair_weights.sample(&mut rng);
-        let mut removed = destroy(&engine, &current.layout, &eligible, d, &weights, &mut rng);
-        for &i in &eligible {
-            if current.layout[i].is_none() && !removed.contains(&i) {
-                removed.push(i);
-            }
-        }
-        let mut layout = current.layout.clone();
-        for &i in &removed {
-            layout[i] = None;
-        }
-        engine.insert(
-            &mut layout,
-            &removed,
-            [Rule::Greedy, Rule::Regret, Rule::Critical, Rule::Split][r],
-            &weights,
-            &budget,
-        );
-        let mut candidate = Candidate::new(&engine, layout);
-        let mut archived = archive.try_insert(candidate.schedule.clone(), candidate.objective);
-        if iteration % 12 == 11 && !budget.expired() {
-            let shifted = local_move(
-                &engine,
-                &candidate.layout,
-                &eligible,
-                &weights,
-                &budget,
-                iteration / 12,
-                &mut rng,
-            );
-            let shifted = Candidate::new(&engine, shifted);
-            archived |= archive.try_insert(shifted.schedule.clone(), shifted.objective);
-            if shifted.scalar(primary) < best.scalar(primary) {
-                best = Candidate::new(&engine, shifted.layout.clone());
-            }
-            if shifted.scalar(&weights) < candidate.scalar(&weights) {
-                if candidate.scalar(primary) < best.scalar(primary) {
-                    best = Candidate::new(&engine, candidate.layout.clone());
-                }
-                candidate = shifted;
-            }
-        }
-        if config.enable_exact_refinement
-            && !small
-            && exact_attempts < 3
-            && iteration % 100 == 99
-            && !budget.expired()
-        {
-            let ranked = bottleneck(&engine, &candidate.layout, &exact_set, 9);
-            if !ranked.is_empty() {
-                exact_attempts += 1;
-                let (layout, complete) = refine_exact(
-                    &engine,
-                    &candidate.layout,
-                    &ranked[..ranked.len().min(9)],
-                    primary,
-                    &budget,
-                    8_000,
-                );
-                stats.exact_refinements += usize::from(complete);
-                if let Some(layout) = layout {
-                    let refined = Candidate::new(&engine, layout);
-                    archived |= archive.try_insert(refined.schedule.clone(), refined.objective);
-                    if refined.scalar(primary) < candidate.scalar(primary) {
-                        candidate = refined;
-                    }
-                }
-            }
-        }
-        let global_improvement = candidate.scalar(primary) < best.scalar(primary);
-        if global_improvement {
-            best = Candidate::new(&engine, candidate.layout.clone());
-        }
-        let old = current.scalar(&weights);
-        let new = candidate.scalar(&weights);
-        let index = iteration % history.len();
-        let improving = new < old;
-        let temperature = 0.12 * (1.0 - iteration as f64 / config.iterations as f64).max(0.05);
-        let escape = new > old && unit(&mut rng) < (-(new - old) / temperature).exp();
-        let drops_feasibility =
-            current.objective.is_feasible() && !candidate.objective.is_feasible();
-        let accepted = escape
-            || (!drops_feasibility && (new <= old || new <= history[index].scalarize(&weights)));
-        if accepted {
-            current = candidate;
-        }
-        history[index] = current.objective;
-        let reward = if global_improvement {
-            8.0
-        } else if accepted && improving {
-            4.0
-        } else if archived {
-            3.0
-        } else if accepted {
-            0.5
+    let search = AlnsSearch {
+        engine: &engine,
+        config,
+        budget: &budget,
+        eligible: &eligible,
+        exact_set: &exact_set,
+        small,
+    };
+    let restarts = config.parallel_restarts.max(1);
+    let run = |index| {
+        let seed = stream_seed(config.seed, index);
+        let start = if index == 0 || warm_start.is_some() {
+            &current
         } else {
-            0.0
+            &portfolio[(index - 1) % portfolio.len()]
         };
-        destroy_weights.reward(d, reward);
-        repair_weights.reward(r, reward);
-        stats.destroy_usage[d] += 1;
-        stats.repair_usage[r] += 1;
-        stats.iterations_run += 1;
-        if iteration % 20 == 19 {
-            destroy_weights.update();
-            repair_weights.update();
+        let mut initial_front = ParetoArchive::new(config.pareto_archive_limit);
+        for (schedule, objective) in archive.solutions() {
+            initial_front.try_insert(schedule.clone(), *objective);
         }
+        search.run(best.clone(), start.clone(), seed, initial_front)
+    };
+    let results = if restarts == 1 || config.iterations == 0 || eligible.is_empty() {
+        vec![run(0)]
+    } else {
+        (0..restarts).into_par_iter().map(run).collect()
+    };
+    for (candidate, front, restart_stats) in results {
+        for (schedule, objective) in front {
+            archive.try_insert(schedule, objective);
+        }
+        archive.try_insert(candidate.schedule.clone(), candidate.objective);
+        if candidate.scalar(primary) < best.scalar(primary) {
+            best = candidate;
+        }
+        stats.iterations_run += restart_stats.iterations_run;
+        stats.exact_refinements += restart_stats.exact_refinements;
+        for (total, count) in stats
+            .destroy_usage
+            .iter_mut()
+            .zip(restart_stats.destroy_usage)
+        {
+            *total += count;
+        }
+        for (total, count) in stats
+            .repair_usage
+            .iter_mut()
+            .zip(restart_stats.repair_usage)
+        {
+            *total += count;
+        }
+    }
+    if config.enable_exact_refinement {
+        refine_milp(&search, &mut best, &mut archive, &mut stats);
     }
     if !best.objective.is_feasible() {
         return Err(no_schedule(problem, &best.layout));
@@ -1660,6 +1681,219 @@ pub(crate) fn solve_with_warm_start(
         propagation,
         stats,
     })
+}
+
+struct AlnsSearch<'a> {
+    engine: &'a Engine<'a>,
+    config: &'a SolverConfig,
+    budget: &'a Budget,
+    eligible: &'a [usize],
+    exact_set: &'a [usize],
+    small: bool,
+}
+
+impl AlnsSearch<'_> {
+    fn run(
+        &self,
+        mut best: Candidate,
+        mut current: Candidate,
+        seed: u64,
+        mut archive: ParetoArchive,
+    ) -> (Candidate, Vec<(Schedule, ObjectiveVector)>, SolveStats) {
+        let &Self {
+            engine,
+            config,
+            budget,
+            eligible,
+            exact_set,
+            small,
+        } = self;
+        let primary = &config.weights;
+        let mut stats = SolveStats::default();
+        let mut rng = SplitMix64::new(seed);
+        let mut destroy_weights = OperatorWeights::<5>::new();
+        let mut repair_weights = OperatorWeights::<4>::new();
+        let mut history =
+            vec![current.objective; config.lahc_history_len.clamp(1, config.iterations.max(1))];
+        let mut exact_attempts = 0;
+        for iteration in 0..config.iterations {
+            if eligible.is_empty() || budget.expired() {
+                break;
+            }
+            let weights = diversified(*primary, iteration);
+            let d = destroy_weights.sample(&mut rng);
+            let r = repair_weights.sample(&mut rng);
+            let mut removed = destroy(engine, &current.layout, eligible, d, &weights, &mut rng);
+            for &i in eligible {
+                if current.layout[i].is_none() && !removed.contains(&i) {
+                    removed.push(i);
+                }
+            }
+            let mut layout = current.layout.clone();
+            for &i in &removed {
+                layout[i] = None;
+            }
+            engine.insert(
+                &mut layout,
+                &removed,
+                [Rule::Greedy, Rule::Regret, Rule::Critical, Rule::Split][r],
+                &weights,
+                budget,
+            );
+            let mut candidate = Candidate::new(engine, layout);
+            let mut archived = archive.try_insert(candidate.schedule.clone(), candidate.objective);
+            if iteration % 12 == 11 && !budget.expired() {
+                let shifted = local_move(
+                    engine,
+                    &candidate.layout,
+                    eligible,
+                    &weights,
+                    budget,
+                    iteration / 12,
+                    &mut rng,
+                );
+                let shifted = Candidate::new(engine, shifted);
+                archived |= archive.try_insert(shifted.schedule.clone(), shifted.objective);
+                if shifted.scalar(primary) < best.scalar(primary) {
+                    best = shifted.clone();
+                }
+                if shifted.scalar(&weights) < candidate.scalar(&weights) {
+                    if candidate.scalar(primary) < best.scalar(primary) {
+                        best = candidate.clone();
+                    }
+                    candidate = shifted;
+                }
+            }
+            if config.enable_exact_refinement
+                && !small
+                && exact_attempts < 3
+                && iteration % 100 == 99
+                && !budget.expired()
+            {
+                let ranked = bottleneck(engine, &candidate.layout, exact_set, 9, false);
+                if !ranked.is_empty() {
+                    exact_attempts += 1;
+                    let (layout, complete) = refine_exact(
+                        engine,
+                        &candidate.layout,
+                        &ranked[..ranked.len().min(9)],
+                        primary,
+                        budget,
+                        8_000,
+                    );
+                    stats.exact_refinements += usize::from(complete);
+                    if let Some(layout) = layout {
+                        let refined = Candidate::new(engine, layout);
+                        archived |= archive.try_insert(refined.schedule.clone(), refined.objective);
+                        if refined.scalar(primary) < candidate.scalar(primary) {
+                            candidate = refined;
+                        }
+                    }
+                }
+            }
+            let global_improvement = candidate.scalar(primary) < best.scalar(primary);
+            if global_improvement {
+                best = candidate.clone();
+            }
+            let old = current.scalar(&weights);
+            let new = candidate.scalar(&weights);
+            let index = iteration % history.len();
+            let improving = new < old;
+            let temperature = 0.12 * (1.0 - iteration as f64 / config.iterations as f64).max(0.05);
+            let escape = new > old && unit(&mut rng) < (-(new - old) / temperature).exp();
+            let drops_feasibility =
+                current.objective.is_feasible() && !candidate.objective.is_feasible();
+            let accepted = escape
+                || (!drops_feasibility
+                    && (new <= old || new <= history[index].scalarize(&weights)));
+            if accepted {
+                current = candidate;
+            }
+            history[index] = current.objective;
+            let reward = if global_improvement {
+                8.0
+            } else if accepted && improving {
+                4.0
+            } else if archived {
+                3.0
+            } else if accepted {
+                0.5
+            } else {
+                0.0
+            };
+            destroy_weights.reward(d, reward);
+            repair_weights.reward(r, reward);
+            stats.destroy_usage[d] += 1;
+            stats.repair_usage[r] += 1;
+            stats.iterations_run += 1;
+            if iteration % 20 == 19 {
+                destroy_weights.update();
+                repair_weights.update();
+            }
+        }
+        (best, archive.solutions().to_vec(), stats)
+    }
+}
+
+fn refine_milp(
+    search: &AlnsSearch<'_>,
+    best: &mut Candidate,
+    archive: &mut ParetoArchive,
+    stats: &mut SolveStats,
+) {
+    let AlnsSearch {
+        engine,
+        config,
+        budget,
+        eligible,
+        exact_set,
+        ..
+    } = search;
+    if exact_set.is_empty() {
+        return;
+    }
+    let time = budget.time.map_or(0.10, |limit| {
+        limit
+            .saturating_sub(budget.start.elapsed())
+            .as_secs_f64()
+            .min(0.10)
+    });
+    if time < 0.001 {
+        return;
+    }
+    let mut free = if eligible.len() <= 14 {
+        exact_set.to_vec()
+    } else if !best.objective.is_feasible() || best.objective.weighted_tardiness > 0.0 {
+        bottleneck(engine, &best.layout, exact_set, 14, true)
+    } else {
+        return;
+    };
+    free.sort_by_key(|&i| best.layout[i].is_some());
+    free.truncate(14);
+    if best
+        .layout
+        .iter()
+        .enumerate()
+        .any(|(i, p)| p.is_none() && !free.contains(&i))
+    {
+        return;
+    }
+    let ids: Vec<_> = free.iter().map(|&i| engine.problem.tasks[i].id).collect();
+    let milp = MilpConfig {
+        time_limit_secs: time,
+        weights: config.weights,
+        baseline: config.baseline.clone(),
+    };
+    stats.milp_refinements += 1;
+    if let Ok(result) = solve_milp_window(engine.problem, &best.schedule, &ids, &milp)
+        && let Some(schedule) = result.schedule
+    {
+        let refined = Candidate::new(engine, engine.layout(&schedule));
+        archive.try_insert(refined.schedule.clone(), refined.objective);
+        if refined.scalar(&config.weights) < best.scalar(&config.weights) {
+            *best = refined;
+        }
+    }
 }
 
 pub(crate) fn right_shift(
@@ -1908,6 +2142,91 @@ mod tests {
             objective.scalarize(&config.weights)
         );
         assert_eq!(hybrid.stats.exact_refinements, 1);
+        assert_eq!(hybrid.stats.milp_refinements, 1);
+    }
+
+    #[test]
+    fn parallel_restarts_merge_archives_and_are_independent_of_worker_count() {
+        let p = problem(
+            (1..=5).map(|id| task(id, id as Minute + 2)).collect(),
+            0,
+            80,
+        );
+        let single = SolverConfig {
+            iterations: 24,
+            seed: u64::MAX - 2,
+            enable_exact_refinement: false,
+            ..SolverConfig::default()
+        };
+        let parallel = SolverConfig {
+            parallel_restarts: 3,
+            ..single.clone()
+        };
+        let run = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| solve(&p, &parallel).unwrap())
+        };
+        let mut one = run(1);
+        let mut four = run(4);
+        assert_eq!(four.stats.iterations_run, 72);
+        assert_eq!(four.stats.destroy_usage.iter().sum::<usize>(), 72);
+        assert_eq!(four.stats.repair_usage.iter().sum::<usize>(), 72);
+        assert_eq!(four.stats.milp_refinements, 0);
+        assert!(four.stats.best_scalar <= solve(&p, &single).unwrap().stats.best_scalar);
+        assert!(!four.pareto_front.is_empty());
+        for (i, (_, objective)) in four.pareto_front.iter().enumerate() {
+            assert!(
+                !four
+                    .pareto_front
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, other))| i != j && other.dominates(objective))
+            );
+        }
+        one.stats.elapsed_ms = 0;
+        four.stats.elapsed_ms = 0;
+        assert_eq!(one, four);
+    }
+
+    #[test]
+    fn milp_polish_accepts_a_better_full_objective() {
+        let mut p = problem(vec![task(1, 5), task(2, 5)], 0, 10);
+        p.tasks[1].deadline = soft(5);
+        let propagation = propagate(&p).unwrap();
+        let engine = Engine::new(&p, &propagation, None);
+        let mut best = Candidate::new(
+            &engine,
+            vec![
+                Some(ScheduledTask {
+                    task_id: TaskId(1),
+                    chunks: vec![ScheduledChunk { start: 0, end: 5 }],
+                }),
+                Some(ScheduledTask {
+                    task_id: TaskId(2),
+                    chunks: vec![ScheduledChunk { start: 5, end: 10 }],
+                }),
+            ],
+        );
+        let config = SolverConfig::default();
+        let search = AlnsSearch {
+            engine: &engine,
+            config: &config,
+            budget: &Budget::new(None),
+            eligible: &[0, 1],
+            exact_set: &[0, 1],
+            small: true,
+        };
+        let mut archive = ParetoArchive::default();
+        let mut stats = SolveStats::default();
+        let before = best.scalar(&config.weights);
+        refine_milp(&search, &mut best, &mut archive, &mut stats);
+        assert_eq!(stats.milp_refinements, 1);
+        assert!(best.objective.is_feasible());
+        assert_eq!(best.objective.weighted_tardiness, 0.0);
+        assert!(best.scalar(&config.weights) < before);
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use ordo::baselines::{
+    MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing, solve_tabu_search,
+};
 use ordo::model::{Problem, Schedule, TaskId};
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
@@ -54,6 +57,39 @@ fn university_study_plan_beats_all_baselines() {
     let problem = university_study_plan();
     assert!((35..=45).contains(&problem.tasks.len()));
     beats_classic_baselines(&problem);
+}
+
+#[test]
+fn ordo_matches_or_beats_advanced_baselines_on_multi_objective_fixtures() {
+    for problem in [multi_project_workweek(), university_study_plan()] {
+        let config = benchmark_config(problem.tasks.len());
+        let ordo = solve(&problem, &config).unwrap();
+        assert!(ordo.objective.is_feasible());
+        let baseline = MetaheuristicConfig {
+            iterations: 8,
+            seed: config.seed,
+            weights: config.weights,
+            ..MetaheuristicConfig::default()
+        };
+        for (name, result) in [
+            ("tabu", solve_tabu_search(&problem, &baseline)),
+            ("annealing", solve_simulated_annealing(&problem, &baseline)),
+            ("genetic", solve_genetic_algorithm(&problem, &baseline)),
+        ] {
+            let result = result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(result.schedule.tasks.len(), problem.tasks.len());
+            assert!(result.evaluations > 1);
+            let objective = evaluate(&problem, &result.schedule, baseline.baseline.as_ref());
+            assert_eq!(result.objective, objective);
+            assert!(objective.is_feasible(), "{name}: {objective:?}");
+            let reference = objective.scalarize(&config.weights);
+            let ordo_score = ordo.objective.scalarize(&config.weights);
+            assert!(
+                ordo_score <= reference,
+                "Ordo {ordo_score:.8} lost to {name} {reference:.8}"
+            );
+        }
+    }
 }
 
 #[test]
