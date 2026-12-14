@@ -4,7 +4,7 @@ Ordo is an AGPL-3.0-only scheduling engine for a single person's calendar. It pl
 
 ## Architecture
 
-The library uses only the standard library, with Rust edition 2024 and `rust-version = "1.100"`. Its seven modules live in `src/`:
+The library targets Rust edition 2024 with `rust-version = "1.100"`. Its modules live in `src/`:
 
 | Module | Responsibility |
 |---|---|
@@ -13,6 +13,7 @@ The library uses only the standard library, with Rust edition 2024 and `rust-ver
 | [`uncertainty`](src/uncertainty.rs) | Duration sampling, critical-chain buffers, analytical risk, and stochastic replay. |
 | [`objective`](src/objective.rs) | Hard-constraint validation, multi-objective scoring, and a bounded Pareto archive. |
 | [`solver`](src/solver.rs) | Constructive heuristics, adaptive search, and exact subset refinement. |
+| [`milp`](src/milp.rs) | HiGHS-backed disjunctive scheduling and fix-and-optimize windows. |
 | [`reschedule`](src/reschedule.rs) | Event application, history preservation, and right-shift or adaptive repair. |
 | [`scenarios`](src/scenarios.rs) | Reproducible realistic and adversarial workloads. |
 
@@ -22,8 +23,11 @@ The library uses only the standard library, with Rust edition 2024 and `rust-ver
 - **Uncertainty:** PERT duration estimates inform root-sum-of-squares (RSS) buffers along precedence and resource chains, accounting for intervening slack. The analytical objective estimates expected positive tardiness; seeded Monte Carlo replay separately measures on-time probability and CVaR-90, the mean weighted tardiness in the worst decile.
 - **Optimization:** A calendar-aware portfolio seeds the search with EDF, MSF, WSPT, ATCS-inspired, and regret-2 schedules. Adaptive large neighborhood search (ALNS) uses five destroy and four repair operators, late acceptance hill climbing (LAHC), and simulated-annealing (SA) escapes. Local search and exact branch-and-bound refine small subsets. The multi-objective ALNS perturbs search weights and records non-dominated trade-offs in a bounded Pareto archive.
 - **Rolling-horizon repair:** Overruns, arrivals, cancellations, deadline changes, and calendar blocks trigger an order-preserving right shift. Adaptive repair can warm-start from that plan and improve it under a stability penalty while preserving completed and in-progress history.
+- **MILP:** HiGHS, via `good_lp`, optimizes a deterministic linear objective over weighted tardiness, window-average energy loss, stability, and makespan. This proof of optimality does not cover Ordo's full objective. Movable tasks must be contiguous; fix-and-optimize can keep existing split placements outside the free set.
 
 ## Run
+
+Building HiGHS from source requires CMake, a C++ compiler, and libclang for Rust bindings. Set `LIBCLANG_PATH` if libclang is not installed in a standard location.
 
 ```sh
 cargo test
@@ -45,4 +49,4 @@ One release run on the bundled fixtures. Lower scalar scores and weighted tardin
 | High uncertainty / fat tail | 8 | 0.988755 / 0.0 (0.02 ms) | 0.988755 / 0.0 (0.02 ms) | 0.988755 / 0.0 (0.02 ms) | 0.988755 / 0.0 | 1 | 0 | 300 draws; on-time / CVaR-90: risk off 12.7% / 98.6; risk on 76.7% / 35.4 |
 | Rolling horizon disruptions | 40 | — | — | — | — | — | 96 | Cumulative WT / stability: right shift 4750.0 / 902.5; adaptive 120.0 / 915.0; 4/4 feasible checkpoints, history preserved |
 
-Timings cover each solve or the adaptive replay, excluding Monte Carlo. Runtime varies by machine.
+Timings cover each solve or the adaptive replay, excluding Monte Carlo. Runtime varies by machine. The CLI also prints a head-to-head comparison against HiGHS on two contiguous-task fixtures, scoring both schedules with the full Ordo objective and reporting the MILP's proof status separately.

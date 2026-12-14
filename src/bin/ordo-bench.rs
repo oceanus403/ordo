@@ -1,3 +1,4 @@
+use ordo::milp::{MilpConfig, solve_milp};
 use ordo::model::{Problem, Schedule};
 use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
@@ -156,6 +157,43 @@ fn run() -> Result<(), String> {
     println!();
     println!(
         "WT = weighted tardiness. Timings cover only each solve or the adaptive replay, excluding Monte Carlo."
+    );
+    println!();
+    println!("### HiGHS MILP comparison");
+    println!();
+    println!(
+        "| Scenario | Tasks | Ordo scalar / WT | Ordo ms | HiGHS scalar / WT | HiGHS status | HiGHS ms |"
+    );
+    println!("|---|---:|---:|---:|---:|---|---:|");
+    for (name, problem) in [
+        ("University study plan", university_study_plan()),
+        ("Tight zero-slack bottleneck", tight_zero_slack_bottleneck()),
+    ] {
+        let config = benchmark_config(problem.tasks.len());
+        let ordo = solve(&problem, &config).map_err(|err| format!("{name}: {err:?}"))?;
+        let milp = solve_milp(
+            &problem,
+            &MilpConfig {
+                weights: config.weights,
+                ..MilpConfig::default()
+            },
+        )
+        .map_err(|err| format!("{name} (HiGHS): {err:?}"))?;
+        let milp_score = milp
+            .objective
+            .map_or_else(|| "—".into(), |obj| score(&obj, &config.weights));
+        println!(
+            "| {name} | {} | {} | {} | {milp_score} | {:?} | {} |",
+            problem.tasks.len(),
+            score(&ordo.objective, &config.weights),
+            ordo.stats.elapsed_ms,
+            milp.status,
+            milp.elapsed_ms
+        );
+    }
+    println!();
+    println!(
+        "Both schedules are scored with the full Ordo objective. HiGHS optimality refers only to its deterministic linear model (5 s budget)."
     );
     Ok(())
 }

@@ -1,3 +1,4 @@
+pub mod milp;
 pub mod model;
 pub mod objective;
 pub mod propagate;
