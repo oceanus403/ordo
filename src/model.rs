@@ -1,0 +1,882 @@
+use std::collections::BinaryHeap;
+
+pub type Minute = i64;
+const DAY: Minute = 24 * 60;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TaskId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ProjectId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ContextTag(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct StudyPlanId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DurationDist {
+    Deterministic(Minute),
+    Pert {
+        optimistic: Minute,
+        likely: Minute,
+        pessimistic: Minute,
+    },
+}
+
+impl DurationDist {
+    fn weighted_sum(self) -> i128 {
+        match self {
+            Self::Deterministic(minutes) => 6 * i128::from(minutes),
+            Self::Pert {
+                optimistic,
+                likely,
+                pessimistic,
+            } => i128::from(optimistic) + 4 * i128::from(likely) + i128::from(pessimistic),
+        }
+    }
+
+    pub fn mean(self) -> f64 {
+        self.weighted_sum() as f64 / 6.0
+    }
+
+    pub fn variance(self) -> f64 {
+        match self {
+            Self::Deterministic(_) => 0.0,
+            Self::Pert {
+                optimistic,
+                pessimistic,
+                ..
+            } => (((i128::from(pessimistic) - i128::from(optimistic)) as f64) / 6.0).powi(2),
+        }
+    }
+
+    pub fn std_dev(self) -> f64 {
+        self.variance().sqrt()
+    }
+
+    /// Round the expected duration to the nearest minute, with ties away from zero.
+    pub fn expected_minutes(self) -> Minute {
+        let sum = self.weighted_sum();
+        ((sum + 3 * sum.signum()) / 6) as Minute
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeadlineKind {
+    Hard,
+    Soft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Deadline {
+    pub time: Minute,
+    pub kind: DeadlineKind,
+    pub tardiness_weight: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SplitPolicy {
+    NonPreemptible,
+    Preemptible {
+        min_chunk: Minute,
+        max_chunk: Minute,
+        split_penalty: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: TaskId,
+    pub name: String,
+    pub project: Option<ProjectId>,
+    pub context: ContextTag,
+    pub duration: DurationDist,
+    pub progress_done: Minute,
+    pub priority: f64,
+    pub release: Minute,
+    pub deadline: Option<Deadline>,
+    pub split: SplitPolicy,
+    pub cognitive_load: f64,
+    pub fixed_start: Option<Minute>,
+    pub study_plan: Option<StudyPlanId>,
+    pub locked: bool,
+}
+
+impl Task {
+    pub fn remaining_duration(&self) -> Minute {
+        self.duration
+            .expected_minutes()
+            .saturating_sub(self.progress_done.max(0))
+            .max(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DepKind {
+    FinishToStart,
+    StartToStart,
+    FinishToFinish,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dependency {
+    pub from: TaskId,
+    pub to: TaskId,
+    pub kind: DepKind,
+    pub min_lag: Minute,
+    pub max_lag: Option<Minute>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecurrenceRule {
+    Daily,
+    /// Bit zero is the weekday of day zero (Monday); bit six is Sunday.
+    Weekly {
+        days_mask: u8,
+    },
+    /// Repeat on days that are multiples of the interval from day zero.
+    EveryNDays(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecurringActivity {
+    pub template: Task,
+    pub rule: RecurrenceRule,
+    /// Local minutes within a day; the occurrence may be scheduled anywhere in this window.
+    pub window: TimeWindow,
+}
+
+impl RecurringActivity {
+    pub fn materialize(
+        &self,
+        horizon_start: Minute,
+        horizon_end: Minute,
+        next_task_id: &mut usize,
+    ) -> Vec<Task> {
+        if horizon_start >= horizon_end
+            || self.window.start < 0
+            || self.window.end > DAY
+            || self.window.start >= self.window.end
+        {
+            return Vec::new();
+        }
+        let first = horizon_start.div_euclid(DAY);
+        let last = (horizon_end - 1).div_euclid(DAY);
+        let (mut day, step) = match self.rule {
+            RecurrenceRule::EveryNDays(0) => return Vec::new(),
+            RecurrenceRule::Weekly { days_mask } if days_mask & 0x7f == 0 => return Vec::new(),
+            RecurrenceRule::EveryNDays(n) => {
+                let n = Minute::from(n);
+                (first + (n - first.rem_euclid(n)) % n, n)
+            }
+            _ => (first, 1),
+        };
+        let mut tasks = Vec::new();
+        while day <= last {
+            if !matches!(self.rule, RecurrenceRule::Weekly { days_mask }
+                if days_mask & (1 << day.rem_euclid(7)) == 0)
+            {
+                let base = i128::from(day) * i128::from(DAY);
+                let start = (base + i128::from(self.window.start)).max(i128::from(horizon_start));
+                let end = (base + i128::from(self.window.end)).min(i128::from(horizon_end));
+                if start < end {
+                    tasks.push(Task {
+                        id: TaskId(*next_task_id),
+                        progress_done: 0,
+                        release: start as Minute,
+                        deadline: Some(Deadline {
+                            time: end as Minute,
+                            kind: DeadlineKind::Hard,
+                            tardiness_weight: 0.0,
+                        }),
+                        fixed_start: None,
+                        locked: false,
+                        ..self.template.clone()
+                    });
+                    *next_task_id += 1;
+                }
+            }
+            day += step;
+        }
+        tasks
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudyPlan {
+    pub id: StudyPlanId,
+    pub name: String,
+    pub target_deadline: Minute,
+    pub session_count: usize,
+    pub session_duration: Minute,
+    /// Preferred finish-to-start gaps, separate from the mandatory spacing bounds.
+    pub ideal_spacing_minutes: Vec<Minute>,
+    pub min_spacing: Minute,
+    pub max_spacing: Minute,
+}
+
+impl StudyPlan {
+    pub fn materialize(
+        &self,
+        release: Minute,
+        next_task_id: &mut usize,
+    ) -> (Vec<Task>, Vec<Dependency>) {
+        let mut tasks: Vec<Task> = Vec::with_capacity(self.session_count);
+        let mut dependencies = Vec::with_capacity(self.session_count.saturating_sub(1));
+        for session in 0..self.session_count {
+            let id = TaskId(*next_task_id);
+            *next_task_id += 1;
+            if let Some(previous) = tasks.last() {
+                dependencies.push(Dependency {
+                    from: previous.id,
+                    to: id,
+                    kind: DepKind::FinishToStart,
+                    min_lag: self.min_spacing,
+                    max_lag: Some(self.max_spacing),
+                });
+            }
+            tasks.push(Task {
+                id,
+                name: format!("{} ({}/{})", self.name, session + 1, self.session_count),
+                project: None,
+                context: ContextTag(0),
+                duration: DurationDist::Deterministic(self.session_duration),
+                progress_done: 0,
+                priority: 1.0,
+                release,
+                deadline: Some(Deadline {
+                    time: self.target_deadline,
+                    kind: DeadlineKind::Hard,
+                    tardiness_weight: 0.0,
+                }),
+                split: SplitPolicy::NonPreemptible,
+                cognitive_load: 1.0,
+                fixed_start: None,
+                study_plan: Some(self.id),
+                locked: false,
+            });
+        }
+        (tasks, dependencies)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeWindow {
+    pub start: Minute,
+    pub end: Minute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnergySlot {
+    pub start: Minute,
+    pub end: Minute,
+    pub focus: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Calendar {
+    available: Vec<TimeWindow>,
+    energy: Vec<EnergySlot>,
+}
+
+impl Calendar {
+    /// Normalize half-open windows; later energy entries override earlier ones.
+    pub fn new(mut available: Vec<TimeWindow>, energy: Vec<EnergySlot>) -> Self {
+        available.retain(|w| w.start < w.end);
+        available.sort_unstable_by_key(|w| w.start);
+        let mut merged: Vec<TimeWindow> = Vec::new();
+        for window in available {
+            if let Some(last) = merged.last_mut().filter(|last| window.start <= last.end) {
+                last.end = last.end.max(window.end);
+            } else {
+                merged.push(window);
+            }
+        }
+        Self {
+            available: merged,
+            energy: normalize_energy(energy),
+        }
+    }
+
+    /// Repeat local work hours and energy slots over `days` starting at day zero.
+    /// Work hours and energy slot boundaries are local minutes in `0..=1440`.
+    pub fn from_daily_hours(
+        days: usize,
+        work_start_min: Minute,
+        work_end_min: Minute,
+        blocked: &[TimeWindow],
+        energy_profile: &[EnergySlot],
+    ) -> Self {
+        let mut available = Vec::new();
+        let mut energy = Vec::new();
+        for day in 0..days {
+            let base = day as i128 * i128::from(DAY);
+            if base >= i128::from(Minute::MAX) {
+                break;
+            }
+            let at = |local: Minute| {
+                (base + i128::from(local.clamp(0, DAY))).min(i128::from(Minute::MAX)) as Minute
+            };
+            available.push(TimeWindow {
+                start: at(work_start_min),
+                end: at(work_end_min),
+            });
+            energy.extend(energy_profile.iter().map(|slot| EnergySlot {
+                start: at(slot.start),
+                end: at(slot.end),
+                focus: slot.focus,
+            }));
+        }
+        let mut calendar = Self::new(available, energy);
+        for &window in blocked {
+            calendar.block_window(window);
+        }
+        calendar
+    }
+
+    pub fn availability(&self) -> &[TimeWindow] {
+        &self.available
+    }
+
+    pub fn energy_slots(&self) -> &[EnergySlot] {
+        &self.energy
+    }
+
+    pub fn is_available(&self, start: Minute, end: Minute) -> bool {
+        if start >= end {
+            return start == end;
+        }
+        let i = self.available.partition_point(|w| w.end <= start);
+        self.available
+            .get(i)
+            .is_some_and(|w| w.start <= start && end <= w.end)
+    }
+
+    pub fn earliest_fit(&self, after: Minute, duration: Minute) -> Option<Minute> {
+        match duration.cmp(&0) {
+            std::cmp::Ordering::Less => return None,
+            std::cmp::Ordering::Equal => return Some(after),
+            std::cmp::Ordering::Greater => {}
+        }
+        let i = self.available.partition_point(|w| w.end <= after);
+        self.available[i..].iter().find_map(|w| {
+            let start = after.max(w.start);
+            (start.checked_add(duration)? <= w.end).then_some(start)
+        })
+    }
+
+    /// Return the latest start whose finish is at or before `before`.
+    pub fn latest_fit(&self, before: Minute, duration: Minute) -> Option<Minute> {
+        match duration.cmp(&0) {
+            std::cmp::Ordering::Less => return None,
+            std::cmp::Ordering::Equal => return Some(before),
+            std::cmp::Ordering::Greater => {}
+        }
+        let i = self.available.partition_point(|w| w.start < before);
+        self.available[..i].iter().rev().find_map(|w| {
+            let start = before.min(w.end).checked_sub(duration)?;
+            (start >= w.start).then_some(start)
+        })
+    }
+
+    /// Minimize finish time; every chunk, including the last, obeys both size bounds.
+    /// Adjacent chunks are permitted within a single availability window.
+    pub fn earliest_preemptible_finish(
+        &self,
+        after: Minute,
+        duration: Minute,
+        min_chunk: Minute,
+        max_chunk: Minute,
+    ) -> Option<Vec<TimeWindow>> {
+        if duration < 0 || min_chunk <= 0 || max_chunk < min_chunk {
+            return None;
+        }
+        if duration == 0 {
+            return Some(Vec::new());
+        }
+        // Use scaled units for equal-sized chunks so reachable totals form one interval.
+        let unit = if min_chunk == max_chunk { min_chunk } else { 1 };
+        if duration % unit != 0 {
+            return None;
+        }
+        let (target, min, max) = (duration / unit, min_chunk / unit, max_chunk / unit);
+        let i = self.available.partition_point(|w| w.end <= after);
+        let mut reachable = vec![(0, 0)];
+        let mut history: Vec<(Minute, TotalRanges, TotalRanges)> = Vec::new();
+        for window in &self.available[i..] {
+            let start = window.start.max(after);
+            let capacity = (window.end.saturating_sub(start) / unit).min(target);
+            if capacity < min {
+                continue;
+            }
+            let choices = chunk_totals(min, max, capacity);
+            if let Some(used) = contribution(&reachable, &choices[1..], target) {
+                let mut chunks = Vec::new();
+                let mut remaining = target - used;
+                append_chunks_reverse(&mut chunks, start, used * unit, min_chunk, max_chunk);
+                for (start, previous, choices) in history.into_iter().rev() {
+                    let used = contribution(&previous, &choices, remaining)?;
+                    remaining -= used;
+                    append_chunks_reverse(&mut chunks, start, used * unit, min_chunk, max_chunk);
+                }
+                chunks.reverse();
+                return Some(chunks);
+            }
+            let mut next = Vec::new();
+            for &(lo, hi) in &reachable {
+                for &(first, last) in &choices {
+                    if first > target - lo {
+                        break;
+                    }
+                    next.push((lo + first, hi.saturating_add(last).min(target)));
+                }
+            }
+            next.sort_unstable();
+            history.push((start, reachable, choices));
+            reachable = merge_totals(next);
+        }
+        None
+    }
+
+    /// Time-weighted focus; unprofiled minutes have neutral focus (0.5).
+    pub fn average_focus(&self, start: Minute, end: Minute) -> f64 {
+        if start >= end {
+            return 0.5;
+        }
+        let i = self.energy.partition_point(|slot| slot.end <= start);
+        let total = (i128::from(end) - i128::from(start)) as f64;
+        let mut weighted = total * 0.5;
+        for slot in self.energy[i..].iter().take_while(|slot| slot.start < end) {
+            let overlap = i128::from(slot.end.min(end)) - i128::from(slot.start.max(start));
+            weighted += overlap as f64 * (slot.focus - 0.5);
+        }
+        (weighted / total).clamp(0.0, 1.0)
+    }
+
+    pub fn block_window(&mut self, window: TimeWindow) {
+        if window.start >= window.end {
+            return;
+        }
+        let first = self.available.partition_point(|w| w.end <= window.start);
+        let last = self.available.partition_point(|w| w.start < window.end);
+        if first == last {
+            return;
+        }
+        let left = self.available[first];
+        let right = self.available[last - 1];
+        self.available.splice(
+            first..last,
+            [
+                TimeWindow {
+                    start: left.start,
+                    end: window.start,
+                },
+                TimeWindow {
+                    start: window.end,
+                    end: right.end,
+                },
+            ]
+            .into_iter()
+            .filter(|w| w.start < w.end),
+        );
+    }
+}
+
+fn normalize_energy(mut slots: Vec<EnergySlot>) -> Vec<EnergySlot> {
+    slots.retain(|s| s.start < s.end && s.focus.is_finite());
+    let mut openings: Vec<_> = (0..slots.len()).collect();
+    openings.sort_unstable_by_key(|&i| slots[i].start);
+    let mut openings = openings.into_iter().peekable();
+    let mut boundaries: Vec<_> = slots.iter().flat_map(|s| [s.start, s.end]).collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut active = BinaryHeap::new();
+    let mut result: Vec<EnergySlot> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        while let Some(i) = openings.next_if(|&i| slots[i].start <= start) {
+            active.push(i);
+        }
+        while active.peek().is_some_and(|&i| slots[i].end <= start) {
+            active.pop();
+        }
+        if let Some(&i) = active.peek() {
+            let focus = slots[i].focus.clamp(0.0, 1.0);
+            if let Some(last) = result
+                .last_mut()
+                .filter(|last| last.end == start && last.focus == focus)
+            {
+                last.end = end;
+            } else {
+                result.push(EnergySlot { start, end, focus });
+            }
+        }
+    }
+    result
+}
+
+type TotalRanges = Vec<(Minute, Minute)>;
+
+fn chunk_totals(min: Minute, max: Minute, capacity: Minute) -> TotalRanges {
+    let mut choices = vec![(0, 0)];
+    if min == max {
+        debug_assert_eq!(min, 1);
+        choices.push((1, capacity));
+        return choices;
+    }
+    let count = capacity / min;
+    for k in 1..=count {
+        let low = k * min;
+        let high = k.saturating_mul(max);
+        // Once two consecutive chunk-count ranges touch, all later ranges touch.
+        if high.saturating_sub(low) >= min - 1 {
+            choices.push((low, count.saturating_mul(max).min(capacity)));
+            break;
+        }
+        choices.push((low, high.min(capacity)));
+    }
+    choices
+}
+
+fn merge_totals(sorted: TotalRanges) -> TotalRanges {
+    let mut merged: TotalRanges = Vec::new();
+    for (lo, hi) in sorted {
+        if let Some(last) = merged
+            .last_mut()
+            .filter(|last| lo <= last.1.saturating_add(1))
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+fn contribution(
+    previous: &[(Minute, Minute)],
+    choices: &[(Minute, Minute)],
+    target: Minute,
+) -> Option<Minute> {
+    for &(small, large) in choices {
+        if small > target {
+            break;
+        }
+        let i = previous.partition_point(|&(lo, _)| lo <= target - small);
+        if i != 0 {
+            let total = previous[i - 1].1.min(target - small);
+            if total >= target - large {
+                return Some(target - total);
+            }
+        }
+    }
+    None
+}
+
+fn append_chunks_reverse(
+    chunks: &mut Vec<TimeWindow>,
+    start: Minute,
+    mut amount: Minute,
+    min: Minute,
+    max: Minute,
+) {
+    let mut count = amount / max + Minute::from(amount % max != 0);
+    while count > 0 {
+        let size = max.min(amount - (count - 1) * min);
+        let end = start + amount;
+        chunks.push(TimeWindow {
+            start: end - size,
+            end,
+        });
+        amount -= size;
+        count -= 1;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScheduledChunk {
+    pub start: Minute,
+    pub end: Minute,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduledTask {
+    pub task_id: TaskId,
+    pub chunks: Vec<ScheduledChunk>,
+}
+
+impl ScheduledTask {
+    pub fn start(&self) -> Option<Minute> {
+        self.chunks.iter().map(|chunk| chunk.start).min()
+    }
+
+    pub fn end(&self) -> Option<Minute> {
+        self.chunks.iter().map(|chunk| chunk.end).max()
+    }
+
+    pub fn total_duration(&self) -> Minute {
+        self.chunks.iter().fold(0, |total, chunk| {
+            total.saturating_add(chunk.end.saturating_sub(chunk.start).max(0))
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Schedule {
+    pub tasks: Vec<ScheduledTask>,
+}
+
+impl Schedule {
+    pub fn get(&self, task_id: TaskId) -> Option<&ScheduledTask> {
+        self.tasks.iter().find(|task| task.task_id == task_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub horizon_start: Minute,
+    pub horizon_end: Minute,
+    pub tasks: Vec<Task>,
+    pub dependencies: Vec<Dependency>,
+    pub calendar: Calendar,
+    pub study_plans: Vec<StudyPlan>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task() -> Task {
+        Task {
+            id: TaskId(99),
+            name: "Read".into(),
+            project: Some(ProjectId(2)),
+            context: ContextTag(3),
+            duration: DurationDist::Deterministic(30),
+            progress_done: 12,
+            priority: 2.0,
+            release: 0,
+            deadline: None,
+            split: SplitPolicy::NonPreemptible,
+            cognitive_load: 0.7,
+            fixed_start: Some(60),
+            study_plan: None,
+            locked: true,
+        }
+    }
+
+    #[test]
+    fn pert_moments_and_remaining_work() {
+        let duration = DurationDist::Pert {
+            optimistic: 10,
+            likely: 20,
+            pessimistic: 40,
+        };
+        assert_eq!(duration.mean(), 130.0 / 6.0);
+        assert_eq!(duration.variance(), 25.0);
+        assert_eq!(duration.std_dev(), 5.0);
+        assert_eq!(duration.expected_minutes(), 22);
+        assert_eq!(
+            DurationDist::Deterministic(Minute::MAX).expected_minutes(),
+            Minute::MAX
+        );
+        let mut task = sample_task();
+        task.duration = duration;
+        assert_eq!(task.remaining_duration(), 10);
+        task.progress_done = 40;
+        assert_eq!(task.remaining_duration(), 0);
+    }
+
+    #[test]
+    fn calendar_normalizes_blocks_and_fits() {
+        let window = |start, end| TimeWindow { start, end };
+        let mut calendar = Calendar::new(
+            vec![
+                window(30, 50),
+                window(90, 110),
+                window(10, 30),
+                window(12, 40),
+            ],
+            vec![],
+        );
+        assert_eq!(calendar.availability(), &[window(10, 50), window(90, 110)]);
+        assert!(calendar.is_available(10, 50));
+        assert!(!calendar.is_available(50, 51));
+        calendar.block_window(window(20, 95));
+        calendar.block_window(window(40, 80));
+        assert_eq!(calendar.availability(), &[window(10, 20), window(95, 110)]);
+        assert_eq!(calendar.earliest_fit(16, 5), Some(95));
+        assert_eq!(calendar.latest_fit(99, 5), Some(15));
+        assert_eq!(calendar.latest_fit(110, 15), Some(95));
+        assert_eq!(calendar.earliest_fit(0, 16), None);
+        assert_eq!(calendar.latest_fit(110, -1), None);
+        assert_eq!(Calendar::default().earliest_fit(12, 0), Some(12));
+    }
+
+    #[test]
+    fn daily_availability_and_weighted_energy() {
+        let calendar = Calendar::from_daily_hours(
+            2,
+            60,
+            120,
+            &[TimeWindow { start: 80, end: 90 }],
+            &[
+                EnergySlot {
+                    start: 60,
+                    end: 100,
+                    focus: 0.0,
+                },
+                EnergySlot {
+                    start: 80,
+                    end: 110,
+                    focus: 1.0,
+                },
+            ],
+        );
+        assert_eq!(calendar.earliest_fit(80, 30), Some(90));
+        assert!(calendar.is_available(DAY + 60, DAY + 120));
+        assert_eq!(calendar.average_focus(60, 120), 35.0 / 60.0);
+        assert_eq!(calendar.average_focus(DAY + 60, DAY + 120), 35.0 / 60.0);
+        assert_eq!(calendar.average_focus(0, 60), 0.5);
+        assert_eq!(calendar.average_focus(60, 60), 0.5);
+    }
+
+    #[test]
+    fn preemptible_fit_repairs_short_tail_and_handles_chunk_count_gaps() {
+        let window = |start, end| TimeWindow { start, end };
+        let calendar = Calendar::new(vec![window(0, 14), window(20, 30)], vec![]);
+        assert_eq!(
+            calendar.earliest_preemptible_finish(0, 17, 8, 10),
+            Some(vec![window(0, 9), window(20, 28)])
+        );
+        assert_eq!(
+            calendar.earliest_preemptible_finish(0, 16, 8, 8),
+            Some(vec![window(0, 8), window(20, 28)])
+        );
+        assert_eq!(calendar.earliest_preemptible_finish(0, 15, 8, 10), None);
+        assert_eq!(calendar.earliest_preemptible_finish(0, 17, 8, 8), None);
+        assert_eq!(
+            calendar.earliest_preemptible_finish(0, 0, 8, 10),
+            Some(vec![])
+        );
+        assert_eq!(calendar.earliest_preemptible_finish(0, 5, 0, 5), None);
+        assert_eq!(
+            Calendar::new(vec![window(0, 20)], vec![])
+                .earliest_preemptible_finish(0, 17, 8, 10)
+                .unwrap()
+                .last(),
+            Some(&window(8, 17))
+        );
+    }
+
+    #[test]
+    fn recurrence_clips_windows_and_allocates_ids_only_for_occurrences() {
+        let mut recurrence = RecurringActivity {
+            template: sample_task(),
+            rule: RecurrenceRule::Daily,
+            window: TimeWindow { start: 30, end: 90 },
+        };
+        let mut next_id = 20;
+        let daily = recurrence.materialize(45, DAY + 75, &mut next_id);
+        assert_eq!(
+            daily.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [TaskId(20), TaskId(21)]
+        );
+        assert_eq!(
+            (daily[0].release, daily[1].deadline.unwrap().time),
+            (45, DAY + 75)
+        );
+        assert!(
+            daily
+                .iter()
+                .all(|t| !t.locked && t.fixed_start.is_none() && t.progress_done == 0)
+        );
+
+        recurrence.rule = RecurrenceRule::Weekly {
+            days_mask: 0b1000001,
+        };
+        let weekly = recurrence.materialize(-DAY, 2 * DAY, &mut next_id);
+        assert_eq!(
+            weekly.iter().map(|t| t.release).collect::<Vec<_>>(),
+            [-DAY + 30, 30]
+        );
+        recurrence.rule = RecurrenceRule::EveryNDays(2);
+        let interval = recurrence.materialize(DAY, 5 * DAY, &mut next_id);
+        assert_eq!(
+            interval.iter().map(|t| t.release).collect::<Vec<_>>(),
+            [2 * DAY + 30, 4 * DAY + 30]
+        );
+        recurrence.rule = RecurrenceRule::EveryNDays(0);
+        assert!(recurrence.materialize(0, DAY, &mut next_id).is_empty());
+        assert_eq!(next_id, 26);
+    }
+
+    #[test]
+    fn study_sessions_preserve_hard_spacing_and_target() {
+        let mut plan = StudyPlan {
+            id: StudyPlanId(7),
+            name: "Calculus".into(),
+            target_deadline: 180,
+            session_count: 3,
+            session_duration: 20,
+            ideal_spacing_minutes: vec![25, 35],
+            min_spacing: 10,
+            max_spacing: 40,
+        };
+        let mut next_id = 5;
+        let (tasks, dependencies) = plan.materialize(8, &mut next_id);
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|t| t.release == 8
+            && t.study_plan == Some(plan.id)
+            && t.remaining_duration() == 20
+            && t.deadline.unwrap().time == 180));
+        assert_eq!(
+            dependencies,
+            [
+                Dependency {
+                    from: TaskId(5),
+                    to: TaskId(6),
+                    kind: DepKind::FinishToStart,
+                    min_lag: 10,
+                    max_lag: Some(40)
+                },
+                Dependency {
+                    from: TaskId(6),
+                    to: TaskId(7),
+                    kind: DepKind::FinishToStart,
+                    min_lag: 10,
+                    max_lag: Some(40)
+                },
+            ]
+        );
+        plan.session_count = 0;
+        assert_eq!(plan.materialize(8, &mut next_id), (vec![], vec![]));
+        assert_eq!(next_id, 8);
+    }
+
+    #[test]
+    fn schedule_handles_unordered_and_empty_chunks() {
+        let mut schedule = Schedule::default();
+        assert!(schedule.get(TaskId(7)).is_none());
+        schedule.tasks.push(ScheduledTask {
+            task_id: TaskId(7),
+            chunks: vec![],
+        });
+        let task = &mut schedule.tasks[0];
+        assert_eq!(
+            (task.start(), task.end(), task.total_duration()),
+            (None, None, 0)
+        );
+        task.chunks.extend([
+            ScheduledChunk { start: 20, end: 25 },
+            ScheduledChunk { start: 5, end: 10 },
+        ]);
+        let task = schedule.get(TaskId(7)).unwrap();
+        assert_eq!(
+            (task.start(), task.end(), task.total_duration()),
+            (Some(5), Some(25), 10)
+        );
+    }
+}
