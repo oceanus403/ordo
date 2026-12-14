@@ -6,13 +6,36 @@ use crate::model::{
     HolisticProfile, Minute, Problem, ProjectId, ProtectionTier, RecurrenceRule, RecurringActivity,
     Schedule, SplitPolicy, TimeWindow,
 };
+use crate::physiology::evaluate_physiology;
 use std::collections::BTreeMap;
 
 const WEEK: Minute = 7 * DAY;
 
 /// Two work projects, meetings and weekday exercise alongside daily needs.
 pub fn holistic_professional_week() -> Problem {
-    let profile = HolisticProfile::default();
+    professional_week(HolisticProfile::default())
+}
+
+/// The professional workload with a later alertness peak, bedtime and meals.
+pub fn holistic_night_owl_week() -> Problem {
+    let profile = HolisticProfile::night_owl();
+    let mut problem = professional_week(profile);
+    let meal_delay = (profile.bedtime_midpoint() - HolisticProfile::default().bedtime_midpoint())
+        .rem_euclid(DAY);
+    for meal in problem
+        .tasks
+        .iter_mut()
+        .filter(|t| t.kind == ActivityKind::Meal)
+    {
+        meal.release += meal_delay;
+        if let Some(due) = &mut meal.deadline {
+            due.time += meal_delay;
+        }
+    }
+    problem
+}
+
+fn professional_week(profile: HolisticProfile) -> Problem {
     let mut problem = blank(WEEK, Calendar::full_24h_with_circadian(7, &profile, &[]));
     problem.holistic = Some(profile);
     problem.execution_profile.hard_constraints = HardHumanConstraints::sustainable();
@@ -119,6 +142,41 @@ pub fn holistic_overloaded_week() -> Problem {
     problem
 }
 
+/// Three shortened midweek nights followed by flexible recovery and weekend overload.
+pub fn holistic_disrupted_irregular_week() -> Problem {
+    let mut problem = holistic_overloaded_week();
+    for activity in &mut problem.tasks {
+        activity.duration_bounds = match activity.kind {
+            ActivityKind::Sleep => Some((420, 540)),
+            ActivityKind::Recovery => Some((15, 45)),
+            ActivityKind::Discretionary => Some((45, 90)),
+            _ => None,
+        };
+    }
+    for (day, late, name, minutes) in [
+        (1, 15, "Early incident handoff", 30),
+        (2, 45, "Family transport", 45),
+        (3, 75, "Building access appointment", 50),
+    ] {
+        let release = day * DAY + late;
+        let wake = release + 420;
+        let sleep = problem
+            .tasks
+            .iter_mut()
+            .filter(|t| t.kind == ActivityKind::Sleep)
+            .nth(day as usize)
+            .expect("one sleep activity per day");
+        sleep.release = release;
+        sleep.deadline = deadline(wake, DeadlineKind::Hard, 0.0);
+        let mut commitment = task(problem.tasks.len(), name, minutes);
+        commitment.kind = ActivityKind::Routine;
+        commitment.protection = ProtectionTier::Committed;
+        commitment.fixed_start = Some(wake);
+        problem.tasks.push(commitment);
+    }
+    problem
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HolisticAudit {
     pub nights: usize,
@@ -140,6 +198,10 @@ pub struct HolisticAudit {
     pub work_deadlines: usize,
     pub work_on_time: usize,
     pub work_deferred: usize,
+    pub mean_task_productivity: f64,
+    pub max_sleep_debt_min: f64,
+    pub final_sleep_debt_min: f64,
+    pub max_circadian_shift_min: f64,
 }
 
 /// Inspect scheduled intervals directly, without consulting solver objective scores.
@@ -147,7 +209,14 @@ pub fn audit_holistic_schedule(problem: &Problem, schedule: &Schedule) -> Holist
     let Some(profile) = problem.holistic else {
         return HolisticAudit::default();
     };
-    let mut report = HolisticAudit::default();
+    let physiology = evaluate_physiology(problem, schedule);
+    let mut report = HolisticAudit {
+        mean_task_productivity: physiology.mean_task_productivity,
+        max_sleep_debt_min: physiology.max_sleep_debt_min,
+        final_sleep_debt_min: physiology.final_sleep_debt_min,
+        max_circadian_shift_min: physiology.max_circadian_shift_min,
+        ..HolisticAudit::default()
+    };
     let first = problem.horizon_start.div_euclid(DAY)
         + Minute::from(problem.horizon_start.rem_euclid(DAY) != 0);
     let stop = problem.horizon_end.div_euclid(DAY);
@@ -170,7 +239,7 @@ pub fn audit_holistic_schedule(problem: &Problem, schedule: &Schedule) -> Holist
             .clone()
             .map(|(s, e)| i128::from(e) - i128::from(s))
             .sum();
-        let complete = placed >= i128::from(task.remaining_duration());
+        let complete = task.duration_violation(placed) == 0;
         if task.protection == ProtectionTier::Essential {
             let fulfilled = complete
                 && placed > 0

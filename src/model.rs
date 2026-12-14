@@ -94,6 +94,8 @@ pub struct Task {
     pub project: Option<ProjectId>,
     pub context: ContextTag,
     pub duration: DurationDist,
+    /// Optional bounds on total activity minutes, including progress already made.
+    pub duration_bounds: Option<(Minute, Minute)>,
     pub progress_done: Minute,
     pub priority: f64,
     pub release: Minute,
@@ -129,10 +131,32 @@ pub enum ProtectionTier {
 
 impl Task {
     pub fn remaining_duration(&self) -> Minute {
-        self.duration
-            .expected_minutes()
-            .saturating_sub(self.progress_done.max(0))
-            .max(0)
+        let expected = self.duration.expected_minutes();
+        let total = match self.duration_bounds {
+            Some((min, max)) if 0 <= min && min <= max => expected.clamp(min, max),
+            _ => expected,
+        };
+        total.saturating_sub(self.progress_done.max(0)).max(0)
+    }
+
+    pub(crate) fn remaining_bounds(&self) -> (Minute, Minute) {
+        match self.duration_bounds {
+            Some((min, max)) if 0 <= min && min <= max => {
+                let progress = self.progress_done.max(0);
+                ((min - progress).max(0), (max - progress).max(0))
+            }
+            _ => (self.remaining_duration(), self.remaining_duration()),
+        }
+    }
+
+    pub(crate) fn valid_duration_bounds(&self) -> bool {
+        self.duration_bounds
+            .is_none_or(|(min, max)| 0 <= min && min <= max)
+    }
+
+    pub(crate) fn duration_violation(&self, actual: i128) -> i128 {
+        let (min, max) = self.remaining_bounds();
+        (i128::from(min) - actual).max(0) + (actual - i128::from(max)).max(0)
     }
 }
 
@@ -266,6 +290,7 @@ impl StudyPlan {
                 project: None,
                 context: ContextTag(0),
                 duration: DurationDist::Deterministic(self.session_duration),
+                duration_bounds: None,
                 progress_done: 0,
                 priority: 1.0,
                 release,
@@ -783,7 +808,7 @@ fn positive_or(value: f64, fallback: f64) -> f64 {
 }
 
 /// Planning preferences, not a clinical sleep or nutrition model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HolisticProfile {
     pub min_sleep_min: Minute,
     pub target_sleep_min: Minute,
@@ -793,6 +818,9 @@ pub struct HolisticProfile {
     pub pre_sleep_wind_down_min: Minute,
     pub max_meal_gap_min: Minute,
     pub min_daily_discretionary_min: Minute,
+    pub sleep_debt_sensitivity: f64,
+    pub circadian_rigidity: f64,
+    pub meal_sensitivity: f64,
 }
 
 impl Default for HolisticProfile {
@@ -805,11 +833,30 @@ impl Default for HolisticProfile {
             pre_sleep_wind_down_min: 60,
             max_meal_gap_min: 360,
             min_daily_discretionary_min: 60,
+            sleep_debt_sensitivity: 1.0,
+            circadian_rigidity: 1.0,
+            meal_sensitivity: 1.0,
         }
     }
 }
 
 impl HolisticProfile {
+    pub fn early_bird() -> Self {
+        Self {
+            chronotype_peak_min: 9 * 60,
+            bedtime_window: (21 * 60 + 30, 22 * 60 + 45),
+            ..Self::default()
+        }
+    }
+
+    pub fn night_owl() -> Self {
+        Self {
+            chronotype_peak_min: 14 * 60 + 30,
+            bedtime_window: (0, 90),
+            ..Self::default()
+        }
+    }
+
     /// Smooth 24-hour alertness proxy: diurnal harmonic with a post-peak dip.
     pub fn circadian_alertness(&self, minute_of_day: Minute) -> f64 {
         let delta = minute_of_day.rem_euclid(DAY) - self.chronotype_peak_min.rem_euclid(DAY);
@@ -828,6 +875,13 @@ impl HolisticProfile {
         } else {
             (offset - end).min(DAY - offset)
         }
+    }
+
+    pub(crate) fn bedtime_midpoint(&self) -> Minute {
+        let (start, end) = self.bedtime_window;
+        let start = start.rem_euclid(DAY);
+        let end = end.rem_euclid(DAY);
+        (start + (end - start).rem_euclid(DAY) / 2).rem_euclid(DAY)
     }
 
     /// Materialize one night ending per calendar day, three meals, recovery,
@@ -854,6 +908,7 @@ impl HolisticProfile {
                     project: None,
                     context: ContextTag(0),
                     duration: DurationDist::Deterministic(duration),
+                    duration_bounds: None,
                     progress_done: 0,
                     priority: 1.0,
                     release: (base + from).max(0),
@@ -991,6 +1046,7 @@ mod tests {
             project: Some(ProjectId(2)),
             context: ContextTag(3),
             duration: DurationDist::Deterministic(30),
+            duration_bounds: None,
             progress_done: 12,
             priority: 2.0,
             release: 0,

@@ -2,14 +2,16 @@ use ordo::baselines::{
     MetaheuristicConfig, solve_genetic_algorithm, solve_simulated_annealing, solve_tabu_search,
 };
 use ordo::model::{
-    Calendar, Deadline, DeadlineKind, DurationDist, HardHumanConstraints, Problem, Schedule,
-    ScheduledChunk, ScheduledTask, SplitPolicy, TaskId, TimeWindow,
+    ActivityKind, Calendar, Deadline, DeadlineKind, DurationDist, HardHumanConstraints,
+    HolisticProfile, Problem, Schedule, ScheduledChunk, ScheduledTask, SplitPolicy, TaskId,
+    TimeWindow,
 };
 use ordo::objective::{ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::holistic::{
-    audit_holistic_schedule, holistic_overloaded_week, holistic_professional_week,
+    audit_holistic_schedule, holistic_disrupted_irregular_week, holistic_night_owl_week,
+    holistic_overloaded_week, holistic_professional_week,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -75,6 +77,80 @@ fn holistic_audit_counts_unplaced_essential_activities_and_nights() {
     assert_eq!(report.essential_violations, 35);
     assert_eq!(report.work_deferred, report.work_tasks);
     assert_eq!(report.max_continuous_work_min, 0);
+    assert_eq!(report.mean_task_productivity, 0.0);
+    assert_eq!(report.final_sleep_debt_min, 7.0 * 480.0);
+}
+
+#[test]
+fn holistic_disrupted_irregular_week_preserves_needs_and_pays_down_sleep_debt() {
+    let problem = holistic_disrupted_irregular_week();
+    let config = SolverConfig {
+        iterations: 24,
+        enable_exact_refinement: false,
+        ..SolverConfig::for_problem(&problem)
+    };
+    let result = solve(&problem, &config).unwrap();
+    assert!(result.objective.is_feasible(), "{:?}", result.objective);
+    let ordo = audit_holistic_schedule(&problem, &result.schedule);
+    let edf = audit_holistic_schedule(&problem, &solve_edf(&problem).unwrap());
+    for report in [&ordo, &edf] {
+        assert_eq!(report.essential_violations, 0, "{report:?}");
+        assert_eq!(report.nights_at_least_seven_hours, 7, "{report:?}");
+        assert_eq!(report.essential_meals_scheduled, 21, "{report:?}");
+        assert!(report.max_continuous_work_min <= 120, "{report:?}");
+    }
+    let sleeps: Vec<_> = problem
+        .tasks
+        .iter()
+        .filter(|t| t.kind == ActivityKind::Sleep)
+        .map(|t| result.schedule.get(t.id).unwrap().total_duration())
+        .collect();
+    assert_eq!(&sleeps[1..4], &[420, 420, 420]);
+    assert!(
+        sleeps[4..].iter().any(|&duration| duration > 480),
+        "{sleeps:?}"
+    );
+    assert!(ordo.work_deferred > 0, "{ordo:?}");
+    assert!(ordo.max_sleep_debt_min >= 180.0, "{ordo:?}");
+    assert!(
+        ordo.final_sleep_debt_min < ordo.max_sleep_debt_min,
+        "{ordo:?}"
+    );
+    assert!(
+        ordo.final_sleep_debt_min < edf.final_sleep_debt_min,
+        "{ordo:?} vs {edf:?}"
+    );
+    assert!(ordo.max_circadian_shift_min > 0.0, "{ordo:?}");
+    assert!(
+        ordo.mean_task_productivity > edf.mean_task_productivity,
+        "{ordo:?} vs {edf:?}"
+    );
+}
+
+#[test]
+fn holistic_night_owl_week_preserves_needs_and_improves_expected_productivity() {
+    let problem = holistic_night_owl_week();
+    assert_eq!(problem.holistic, Some(HolisticProfile::night_owl()));
+    let config = SolverConfig {
+        iterations: 24,
+        enable_exact_refinement: false,
+        ..SolverConfig::for_problem(&problem)
+    };
+    let result = solve(&problem, &config).unwrap();
+    assert!(result.objective.is_feasible(), "{:?}", result.objective);
+    let ordo = audit_holistic_schedule(&problem, &result.schedule);
+    let edf = audit_holistic_schedule(&problem, &solve_edf(&problem).unwrap());
+    for report in [&ordo, &edf] {
+        assert_eq!(report.essential_violations, 0, "{report:?}");
+        assert_eq!(report.nights_at_least_seven_hours, 7, "{report:?}");
+        assert_eq!(report.essential_meals_scheduled, 21, "{report:?}");
+        assert_eq!(report.work_deferred, 0, "{report:?}");
+        assert!(report.max_continuous_work_min <= 120, "{report:?}");
+    }
+    assert!(
+        ordo.mean_task_productivity > edf.mean_task_productivity,
+        "{ordo:?} vs {edf:?}"
+    );
 }
 
 #[test]

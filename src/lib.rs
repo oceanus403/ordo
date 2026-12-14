@@ -2,6 +2,7 @@ pub mod baselines;
 pub mod milp;
 pub mod model;
 pub mod objective;
+pub mod physiology;
 pub mod propagate;
 pub mod reschedule;
 pub mod scenarios;

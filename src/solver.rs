@@ -5,8 +5,9 @@ use crate::model::{
 };
 use crate::objective::{
     Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
-    daily_capacity, daily_cost, each_day, evaluate, fragmentation, physiological, risk_weight,
+    daily_capacity, daily_cost, each_day, evaluate, fragmentation, risk_weight,
 };
+use crate::physiology::trajectory;
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
 use crate::uncertainty::{
     ProactiveConfig, SplitMix64, analytical_deadline_risk, deadline_weight, recommended_buffer,
@@ -411,7 +412,35 @@ impl<'a> Engine<'a> {
         rule: Rule<'_>,
     ) -> Vec<ScheduledTask> {
         let task = &self.problem.tasks[i];
-        let dur = task.remaining_duration();
+        let (min, max) = task.remaining_bounds();
+        if min == max {
+            return self.options_for_duration(i, layout, free, b, rule, min);
+        }
+        let mut durations = vec![min, max, task.remaining_duration(), min + (max - min) / 2];
+        if task.split == SplitPolicy::NonPreemptible {
+            durations.extend(free.availability().iter().filter_map(|w| {
+                let available = w.end.min(b.lf).saturating_sub(w.start.max(b.es));
+                (available >= min).then_some(available.min(max))
+            }));
+        }
+        durations.sort_unstable();
+        durations.dedup();
+        durations
+            .into_iter()
+            .flat_map(|duration| self.options_for_duration(i, layout, free, b, rule, duration))
+            .collect()
+    }
+
+    fn options_for_duration(
+        &self,
+        i: usize,
+        layout: &Layout,
+        free: &Calendar,
+        b: TimeBounds,
+        rule: Rule<'_>,
+        dur: Minute,
+    ) -> Vec<ScheduledTask> {
+        let task = &self.problem.tasks[i];
         if task.release > b.lf {
             return Vec::new();
         }
@@ -455,11 +484,18 @@ impl<'a> Engine<'a> {
             if let Some(p) = self.problem.holistic {
                 if task.kind == ActivityKind::Sleep {
                     each_day(b.es, b.ls.saturating_add(1), |day, _, _| {
-                        for at in [p.bedtime_window.0, p.bedtime_window.1] {
+                        for at in [p.bedtime_window.0, p.bedtime_midpoint(), p.bedtime_window.1] {
                             starts.push(i128::from(day) * 1440 + i128::from(at.rem_euclid(1440)));
                         }
                     });
                 } else if task.kind == ActivityKind::Task && cognitive_load(task) >= 0.5 {
+                    each_day(b.es, b.ls.saturating_add(1), |day, _, _| {
+                        starts.push(
+                            i128::from(day) * 1440
+                                + i128::from(p.chronotype_peak_min.rem_euclid(1440))
+                                - i128::from(dur / 2),
+                        );
+                    });
                     for (other, placement) in self.problem.tasks.iter().zip(layout) {
                         if other.kind == ActivityKind::Sleep
                             && let Some(at) = placement.as_ref().and_then(ScheduledTask::start)
@@ -888,7 +924,8 @@ impl<'a> Engine<'a> {
                     .chain(placement.chunks.iter().map(|c| (c.start, c.end, i)))
                     .collect();
                 timeline.sort_unstable();
-                physiological(self.problem, profile, &timeline).cost
+                let p = trajectory(self.problem, profile, &timeline).summary;
+                p.physiological_cost + p.productivity_loss
             });
         weight(weights.weighted_tardiness) * tardiness
             + weight(weights.risk_cvar) * risk
@@ -1155,8 +1192,7 @@ fn valid_placement(t: &Task, free: &Calendar, b: TimeBounds, p: &ScheduledTask) 
     chunks.sort_unstable_by_key(|c| (c.start, c.end));
     if chunks.windows(2).any(|pair| pair[0].end > pair[1].start)
         || chunks.iter().any(|c| !free.is_available(c.start, c.end))
-        || chunks.iter().map(|c| span(c.start, c.end)).sum::<i128>()
-            != i128::from(t.remaining_duration())
+        || t.duration_violation(chunks.iter().map(|c| span(c.start, c.end)).sum()) > 0
     {
         return false;
     }
@@ -1167,7 +1203,7 @@ fn valid_placement(t: &Task, free: &Calendar, b: TimeBounds, p: &ScheduledTask) 
             max_chunk,
             ..
         } => {
-            t.remaining_duration() == 0
+            p.total_duration() == 0
                 || chunks.iter().all(|c| {
                     let duration = span(c.start, c.end);
                     i128::from(min_chunk) <= duration && duration <= i128::from(max_chunk)
@@ -1742,6 +1778,41 @@ fn local_move(
         return result;
     }
     order.sort_by_key(|&i| times(layout[i].as_ref().expect("placed task")).0);
+    if iteration.is_multiple_of(2) {
+        let elastic: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let (min, max) = engine.problem.tasks[i].remaining_bounds();
+                min < max
+            })
+            .collect();
+        if !elastic.is_empty() {
+            let i = elastic[(iteration / 2) % elastic.len()];
+            let mut best = engine.score(layout).1.scalarize(weights);
+            result[i] = None;
+            if let Some(bounds) = engine.limits(i, &result, None) {
+                let free = engine.free(&result);
+                let mut best_placement = None;
+                for placement in engine.options(i, &result, &free, bounds, Rule::Greedy) {
+                    if budget.expired() {
+                        break;
+                    }
+                    result[i] = Some(placement);
+                    let value = engine.score(&result).1.scalarize(weights);
+                    if value < best {
+                        best = value;
+                        best_placement = result[i].clone();
+                    }
+                }
+                if let Some(placement) = best_placement {
+                    result[i] = Some(placement);
+                    return result;
+                }
+            }
+            return layout.clone();
+        }
+    }
     match iteration % 3 {
         0 if order.len() >= 2 => {
             let adjacent = pick(rng, order.len() - 1);
@@ -1860,7 +1931,8 @@ pub(crate) fn solve_with_warm_start(
             if engine.immovable[i] {
                 *slot = anchors[i].clone();
             } else if slot.as_ref().is_some_and(|p| {
-                p.start().is_none() || p.total_duration() != problem.tasks[i].remaining_duration()
+                p.start().is_none()
+                    || problem.tasks[i].duration_violation(i128::from(p.total_duration())) > 0
             }) {
                 *slot = None;
             }
@@ -1892,7 +1964,10 @@ pub(crate) fn solve_with_warm_start(
     let exact_set: Vec<_> = eligible
         .iter()
         .copied()
-        .filter(|&i| problem.tasks[i].split == SplitPolicy::NonPreemptible)
+        .filter(|&i| {
+            problem.tasks[i].split == SplitPolicy::NonPreemptible
+                && problem.tasks[i].duration_bounds.is_none()
+        })
         .collect();
     let small = !exact_set.is_empty() && exact_set.len() <= 11;
     if config.enable_exact_refinement && small && !budget.expired() {
@@ -2158,7 +2233,13 @@ fn refine_milp(
         exact_set,
         ..
     } = search;
-    if exact_set.is_empty() {
+    if exact_set.is_empty()
+        || engine
+            .problem
+            .tasks
+            .iter()
+            .any(|t| t.duration_bounds.is_some())
+    {
         return;
     }
     let time = budget.time.map_or(0.10, |limit| {
@@ -2337,7 +2418,11 @@ fn propagate_right_shift(
         .collect();
     let durations: Vec<_> = jobs
         .iter()
-        .map(|&(_, i, _)| engine.problem.tasks[i].remaining_duration())
+        .map(|&(_, i, old)| {
+            let task = &engine.problem.tasks[i];
+            let (min, max) = task.remaining_bounds();
+            old.total_duration().clamp(min, max)
+        })
         .collect();
     for &(_, i, _) in &jobs {
         layout[i] = None;
@@ -2440,6 +2525,153 @@ mod tests {
     };
 
     #[test]
+    fn elastic_sleep_move_pays_down_debt_and_improves_next_day_work() {
+        let day = 1440;
+        let mut first = task(0, 420);
+        first.fixed_start = Some(0);
+        first.kind = ActivityKind::Sleep;
+        first.protection = ProtectionTier::Essential;
+        let mut catch_up = task(1, 480);
+        catch_up.release = day;
+        catch_up.kind = ActivityKind::Sleep;
+        catch_up.protection = ProtectionTier::Essential;
+        catch_up.duration_bounds = Some((420, 560));
+        let mut work = task(2, 60);
+        work.fixed_start = Some(day + 600);
+        work.cognitive_load = 1.0;
+        let mut p = problem(vec![first, catch_up, work], 0, 2 * day);
+        p.holistic = Some(crate::model::HolisticProfile {
+            bedtime_window: (0, 0),
+            meal_sensitivity: 0.0,
+            min_daily_discretionary_min: 0,
+            ..Default::default()
+        });
+        let bounds = propagate(&p).unwrap();
+        let engine = Engine::new(&p, &bounds, None);
+        let weights = ObjectiveWeights {
+            physiological: 1.0,
+            ..ObjectiveWeights::default()
+        };
+        let budget = Budget::new(None);
+        let mut layout = engine.anchors(&weights).unwrap();
+        layout[1] = Some(ScheduledTask {
+            task_id: TaskId(1),
+            chunks: vec![ScheduledChunk {
+                start: day + 15,
+                end: day + 495,
+            }],
+        });
+        let candidate = local_move(
+            &engine,
+            &layout,
+            &[1],
+            &weights,
+            &budget,
+            0,
+            &mut SplitMix64::new(0),
+        );
+        let (base, _) = engine.score(&layout);
+        let (improved, objective) = engine.score(&candidate);
+        let before = crate::physiology::evaluate_physiology(&p, &base);
+        let after = crate::physiology::evaluate_physiology(&p, &improved);
+        assert!(objective.is_feasible());
+        assert_ne!(improved.get(TaskId(1)).unwrap().start(), Some(day + 15));
+        assert!(improved.get(TaskId(1)).unwrap().total_duration() > 480);
+        assert!(after.final_sleep_debt_min < before.final_sleep_debt_min);
+        assert!(after.mean_task_productivity > before.mean_task_productivity);
+
+        let config = SolverConfig {
+            weights,
+            iterations: 24,
+            enable_exact_refinement: false,
+            ..Default::default()
+        };
+        let solved = solve(&p, &config).unwrap();
+        assert!(solved.objective.is_feasible());
+        assert!(solved.schedule.get(TaskId(1)).unwrap().total_duration() > 480);
+    }
+
+    #[test]
+    fn holistic_elastic_sleep_preserves_needs_during_repeated_disruptions_and_overload() {
+        use crate::scenarios::holistic::{audit_holistic_schedule, holistic_overloaded_week};
+        let mut problem = holistic_overloaded_week();
+        let sleeps: Vec<_> = problem
+            .tasks
+            .iter_mut()
+            .filter(|t| t.kind == ActivityKind::Sleep)
+            .collect();
+        for (day, sleep) in sleeps.into_iter().enumerate() {
+            let day = day as Minute;
+            sleep.duration_bounds = Some((420, 540));
+            if day < 4 {
+                // Four irregular, shortened sleep opportunities before the weekend overload.
+                sleep.release = day * 1440 + 20 * day;
+                let wake = sleep.release + 420;
+                problem.calendar.block_window(TimeWindow {
+                    start: wake,
+                    end: wake + 90,
+                });
+            }
+        }
+        let solved = solve(
+            &problem,
+            &SolverConfig {
+                iterations: 24,
+                enable_exact_refinement: false,
+                ..SolverConfig::for_problem(&problem)
+            },
+        )
+        .unwrap();
+        assert!(solved.objective.is_feasible(), "{:?}", solved.objective);
+        let report = audit_holistic_schedule(&problem, &solved.schedule);
+        let trajectory = crate::physiology::evaluate_physiology(&problem, &solved.schedule);
+        assert_eq!(report.essential_violations, 0, "{report:?}");
+        assert_eq!(report.nights_at_least_seven_hours, 7);
+        assert!(report.work_deferred > 0);
+        assert!(report.max_continuous_work_min <= 120);
+        assert!(trajectory.max_sleep_debt_min >= 240.0);
+        assert!(trajectory.final_sleep_debt_min < trajectory.max_sleep_debt_min);
+    }
+
+    #[test]
+    fn holistic_chronotypes_place_deep_work_at_distinct_peaks() {
+        for profile in [
+            crate::model::HolisticProfile::early_bird(),
+            crate::model::HolisticProfile::night_owl(),
+        ] {
+            let mut sleep = task(0, 480);
+            sleep.kind = ActivityKind::Sleep;
+            sleep.fixed_start = Some(0);
+            let mut work = task(1, 60);
+            work.release = 8 * 60;
+            work.cognitive_load = 1.0;
+            work.protection = ProtectionTier::Committed;
+            let mut p = problem(vec![sleep, work], 0, 1440);
+            p.holistic = Some(crate::model::HolisticProfile {
+                meal_sensitivity: 0.0,
+                ..profile
+            });
+            p.calendar = Calendar::full_24h_with_circadian(1, &profile, &[]);
+            let result = solve(
+                &p,
+                &SolverConfig {
+                    iterations: 24,
+                    enable_exact_refinement: false,
+                    ..SolverConfig::for_problem(&p)
+                },
+            )
+            .unwrap();
+            assert!(result.objective.is_feasible());
+            let midpoint = result.schedule.get(TaskId(1)).unwrap().start().unwrap() + 30;
+            assert!(
+                (midpoint - profile.chronotype_peak_min).abs() <= 30,
+                "{midpoint} vs {}",
+                profile.chronotype_peak_min
+            );
+        }
+    }
+
+    #[test]
     fn diversified_calibration_preserves_zero_and_relative_weights() {
         let primary = ObjectiveWeights {
             risk_cvar: 0.0,
@@ -2465,6 +2697,7 @@ mod tests {
             project: None,
             context: ContextTag(0),
             duration: DurationDist::Deterministic(duration),
+            duration_bounds: None,
             progress_done: 0,
             priority: 1.0,
             release: 0,

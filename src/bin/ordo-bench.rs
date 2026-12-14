@@ -8,7 +8,8 @@ use ordo::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
 use ordo::propagate::Conflict;
 use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::holistic::{
-    audit_holistic_schedule, holistic_overloaded_week, holistic_professional_week,
+    audit_holistic_schedule, holistic_disrupted_irregular_week, holistic_night_owl_week,
+    holistic_overloaded_week, holistic_professional_week,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -845,12 +846,14 @@ fn run_sustainable() -> Result<(), String> {
 fn run_holistic() -> Result<(), String> {
     println!("### Seven-day, 24-hour holistic schedule audit\n");
     println!(
-        "| Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total |"
+        "| Scenario | Solver | Nightly sleep min / mean (h) | Nights ≥7 h | Bedtimes in window | Essential meals | Essential violations | Max waking meal gap (min) | Wind-down violations | Mean discretionary (min/day) | Max continuous work (min) | Work on time / due | Work deferred / total | Mean expected productivity | Max / final sleep debt (min) | Max circadian shift (min) |"
     );
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (scenario, problem) in [
         ("Professional", holistic_professional_week()),
         ("Overloaded", holistic_overloaded_week()),
+        ("Disrupted/Irregular", holistic_disrupted_irregular_week()),
+        ("Night-Owl", holistic_night_owl_week()),
     ] {
         let config = SolverConfig {
             iterations: 24,
@@ -863,7 +866,7 @@ fn run_holistic() -> Result<(), String> {
             let schedule = result.map_err(|e| format!("{scenario} {solver}: {e:?}"))?;
             let a = audit_holistic_schedule(&problem, &schedule);
             println!(
-                "| {scenario} | {solver} | {:.1} / {:.1} | {}/{} | {}/{} | {}/{} | {} | {} | {} | {:.1} | {} | {}/{} | {}/{} |",
+                "| {scenario} | {solver} | {:.1} / {:.1} | {}/{} | {}/{} | {}/{} | {} | {} | {} | {:.1} | {} | {}/{} | {}/{} | {:.1}% | {:.0} / {:.0} | {:.0} |",
                 a.min_nightly_sleep_hours,
                 a.mean_nightly_sleep_hours,
                 a.nights_at_least_seven_hours,
@@ -881,6 +884,10 @@ fn run_holistic() -> Result<(), String> {
                 a.work_deadlines,
                 a.work_deferred,
                 a.work_tasks,
+                100.0 * a.mean_task_productivity,
+                a.max_sleep_debt_min,
+                a.final_sleep_debt_min,
+                a.max_circadian_shift_min,
             );
         }
     }

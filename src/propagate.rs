@@ -47,6 +47,9 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
     }
     let mut ids = HashMap::with_capacity(tasks.len());
     for (i, task) in tasks.iter().enumerate() {
+        if !task.valid_duration_bounds() {
+            return Err(conflict("invalid activity duration bounds", vec![task.id]));
+        }
         if ids.insert(task.id, i).is_some() {
             return Err(conflict("duplicate task ID", vec![task.id]));
         }
@@ -67,13 +70,19 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
         } else {
             (release, deadline)
         };
-        let mut duration = i128::from(task.remaining_duration());
+        let (min_duration, max_duration) = task.remaining_bounds();
+        let mut duration = i128::from(min_duration);
         if deferrable[i] {
             duration = duration.min(i128::from(deadline) - i128::from(release));
         }
         constrain(&mut base, f, s, -duration);
-        if task.split == SplitPolicy::NonPreemptible || duration == 0 {
-            constrain(&mut base, s, f, duration);
+        if task.split == SplitPolicy::NonPreemptible || max_duration == 0 {
+            let upper = if min_duration == max_duration {
+                duration
+            } else {
+                i128::from(max_duration)
+            };
+            constrain(&mut base, s, f, upper);
         }
         if let Some(at) = task.fixed_start {
             constrain(&mut base, origin, s, i128::from(at));
@@ -125,7 +134,7 @@ pub fn propagate(problem: &Problem) -> Result<PropagationResult, Conflict> {
         for (i, ((task, b), (release, deadline))) in
             tasks.iter().zip(&bounds).zip(&mut tightened).enumerate()
         {
-            let duration = task.remaining_duration();
+            let duration = task.remaining_bounds().0;
             if deferrable[i] || task.split != SplitPolicy::NonPreemptible || duration == 0 {
                 continue;
             }
@@ -260,7 +269,7 @@ fn unary_pass(
         .zip(bounds)
         .enumerate()
         .filter_map(|(index, (task, b))| {
-            let duration = i128::from(task.remaining_duration());
+            let duration = i128::from(task.remaining_bounds().0);
             if deferrable[index] || task.split != SplitPolicy::NonPreemptible || duration == 0 {
                 return None;
             }
@@ -404,6 +413,7 @@ mod tests {
             project: None,
             context: ContextTag(0),
             duration: DurationDist::Deterministic(duration),
+            duration_bounds: None,
             progress_done: 0,
             priority: 1.0,
             release,

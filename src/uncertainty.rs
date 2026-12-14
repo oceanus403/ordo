@@ -180,7 +180,7 @@ impl Plan {
             }
         }
         for (i, task) in problem.tasks.iter().enumerate() {
-            if chunks[i].is_empty() && task.remaining_duration() == 0 {
+            if chunks[i].is_empty() && task.remaining_bounds().1 == 0 {
                 let at = task
                     .fixed_start
                     .unwrap_or_else(|| task.release.max(problem.horizon_start));
@@ -386,7 +386,11 @@ fn remaining_fraction(task: &Task) -> f64 {
 }
 
 fn remaining_sd(task: &Task) -> f64 {
-    task.duration.std_dev() * remaining_fraction(task)
+    if task.duration_bounds.is_some() {
+        0.0
+    } else {
+        task.duration.std_dev() * remaining_fraction(task)
+    }
 }
 
 fn dependency_points(
@@ -547,8 +551,14 @@ pub fn evaluate_robustness_with_sampling(
             |samples, index| {
                 let mut rng = SmallRng::seed_from_u64(stream_seed(seed, index));
                 samples.clear();
-                samples.extend(problem.tasks.iter().map(|t| {
-                    if t.remaining_duration() == 0 {
+                samples.extend(problem.tasks.iter().enumerate().map(|(i, t)| {
+                    if t.duration_bounds.is_some() {
+                        plan.chunks[i]
+                            .iter()
+                            .map(|c| span(c.start, c.end))
+                            .sum::<i128>()
+                            .clamp(0, i128::from(Minute::MAX)) as Minute
+                    } else if t.remaining_duration() == 0 {
                         0
                     } else if matches!(t.duration, DurationDist::Deterministic(_)) {
                         t.remaining_duration()
@@ -843,6 +853,7 @@ mod tests {
             project: None,
             context: ContextTag(0),
             duration,
+            duration_bounds: None,
             progress_done: 0,
             priority: 1.0,
             release: 0,

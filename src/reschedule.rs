@@ -8,6 +8,7 @@ use crate::solver::{SolveStats, SolverConfig, conflict, right_shift, solve_with_
 use crate::uncertainty::{ProactiveConfig, analytical_deadline_risk, span};
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Keep the public NewTask constructor by value.
 pub enum ScheduleEvent {
     ProgressUpdate {
         task_id: TaskId,
@@ -185,9 +186,11 @@ fn freeze_progress(task: &mut Task, previous: &[ScheduledChunk], advance_checkpo
     if let Some(first) = previous.first() {
         if advance_checkpoint || !task.locked {
             let elapsed = work(previous).clamp(0, i128::from(Minute::MAX)) as Minute;
-            task.progress_done = task
-                .progress_done
-                .max(elapsed.min(task.duration.expected_minutes().max(0)));
+            let expected = task.duration_bounds.map_or_else(
+                || task.duration.expected_minutes().max(0),
+                |(_, max)| max.max(0),
+            );
+            task.progress_done = task.progress_done.max(elapsed.min(expected));
         }
         task.locked = true;
         task.fixed_start = Some(first.start);
@@ -213,7 +216,7 @@ pub fn apply_events(
             } => {
                 if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *task_id) {
                     t.progress_done = (*progress_done).max(0);
-                    if t.remaining_duration() == 0 {
+                    if t.remaining_bounds().1 == 0 {
                         t.locked = true;
                         t.fixed_start.get_or_insert(now);
                     }
@@ -229,6 +232,7 @@ pub fn apply_events(
                             .max(0)
                             .saturating_add((*new_remaining).max(0)),
                     );
+                    t.duration_bounds = None;
                 }
             }
             ScheduleEvent::NewTask(t) => problem.tasks.push(t.clone()),
@@ -238,6 +242,7 @@ pub fn apply_events(
                     problem.tasks.retain(|t| t.id != *id);
                 } else if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *id) {
                     t.duration = DurationDist::Deterministic(t.progress_done.max(0));
+                    t.duration_bounds = None;
                     t.deadline = None;
                     t.study_plan = None;
                 }
@@ -292,10 +297,11 @@ fn prepare(
             } else {
                 t.release = t.release.max(now);
                 if t.fixed_start.is_some() || t.locked {
-                    if let Some(start) = t
-                        .fixed_start
-                        .filter(|_| !t.locked && t.split == SplitPolicy::NonPreemptible)
-                    {
+                    if let Some(start) = t.fixed_start.filter(|_| {
+                        !t.locked
+                            && t.duration_bounds.is_none()
+                            && t.split == SplitPolicy::NonPreemptible
+                    }) {
                         let end = start.checked_add(t.remaining_duration()).ok_or_else(|| {
                             conflict("fixed task finish overflows minute range", vec![t.id])
                         })?;
@@ -319,11 +325,19 @@ fn prepare(
                 }
             }
         } else {
+            let retained = t
+                .duration_bounds
+                .and_then(|_| baseline.get(t.id))
+                .map(|p| p.total_duration());
             freeze_progress(t, &chunks, false);
+            let (min, max) = t.remaining_bounds();
             frozen.push(Frozen {
                 index: i,
                 chunks,
-                remaining: t.remaining_duration(),
+                remaining: retained.map_or_else(
+                    || t.remaining_duration(),
+                    |total| total.saturating_sub(t.progress_done).clamp(min, max),
+                ),
             });
         }
     }
@@ -344,6 +358,16 @@ fn prepare(
     {
         let task = &mut problem.tasks[index];
         if task.split == SplitPolicy::NonPreemptible && remaining > 0 {
+            let remaining = if task.duration_bounds.is_some() {
+                let contiguous = free
+                    .availability()
+                    .iter()
+                    .find(|w| w.start <= now && now < w.end)
+                    .map_or(0, |w| w.end.saturating_sub(now));
+                remaining.min(contiguous).max(task.remaining_bounds().0)
+            } else {
+                remaining
+            };
             let end = now.checked_add(remaining).ok_or_else(|| {
                 conflict("running task finish overflows minute range", vec![task.id])
             })?;
@@ -401,6 +425,7 @@ fn prepare(
         let duration = Minute::try_from(work(&chunks))
             .map_err(|_| conflict("locked duration overflows minute range", vec![task.id]))?;
         task.duration = DurationDist::Deterministic(duration);
+        task.duration_bounds = None;
         task.progress_done = 0;
         replace(&mut baseline, task.id, chunks);
     }
@@ -636,6 +661,28 @@ fn repair_conflict(problem: &Problem, schedule: &Schedule) -> Conflict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_elastic_activity_keeps_its_reservation_or_shortens_to_fit() {
+        let mut elastic = task(0, 10);
+        elastic.duration_bounds = Some((15, 30));
+        let p = problem(vec![elastic]);
+        let baseline = schedule(&[(0, 0, 25)]);
+        let (prepared, retained) = prepare(&p, &baseline, 17).unwrap();
+        assert_eq!(position(&retained, 0), (0, 25));
+        assert_eq!(prepared.tasks[0].remaining_duration(), 25);
+        let mut clipped = p;
+        clipped
+            .calendar
+            .block_window(TimeWindow { start: 20, end: 40 });
+        let (prepared, retained) = prepare(&clipped, &baseline, 17).unwrap();
+        assert_eq!(position(&retained, 0), (0, 20));
+        assert_eq!(prepared.tasks[0].remaining_duration(), 20);
+        clipped
+            .calendar
+            .block_window(TimeWindow { start: 13, end: 20 });
+        assert!(prepare(&clipped, &baseline, 12).is_err());
+    }
     use crate::model::{ContextTag, DeadlineKind, DepKind, Dependency};
 
     fn task(id: usize, duration: Minute) -> Task {
@@ -645,6 +692,7 @@ mod tests {
             project: None,
             context: ContextTag(0),
             duration: DurationDist::Deterministic(duration),
+            duration_bounds: None,
             progress_done: 0,
             priority: 1.0,
             release: 0,

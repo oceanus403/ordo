@@ -94,6 +94,12 @@ fn solve_model(
     config: &MilpConfig,
     window: Option<(&Schedule, &HashSet<TaskId>)>,
 ) -> Result<MilpResult, Conflict> {
+    if let Some(task) = problem.tasks.iter().find(|t| t.duration_bounds.is_some()) {
+        return Err(conflict(
+            "MILP does not optimize elastic durations",
+            vec![task.id],
+        ));
+    }
     let clock = Instant::now();
     let result = |status, schedule: Option<Schedule>| MilpResult {
         status,
@@ -460,6 +466,7 @@ mod tests {
             project: None,
             context: ContextTag(0),
             duration: DurationDist::Deterministic(duration),
+            duration_bounds: None,
             progress_done: 0,
             priority: 1.0,
             release: 0,

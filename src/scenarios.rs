@@ -29,6 +29,7 @@ fn task(id: usize, name: impl Into<String>, minutes: Minute) -> Task {
         project: None,
         context: ContextTag(0),
         duration: DurationDist::Deterministic(minutes),
+        duration_bounds: None,
         progress_done: 0,
         priority: 1.0,
         release: 0,
