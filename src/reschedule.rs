@@ -1,0 +1,765 @@
+use crate::model::{
+    Calendar, Deadline, DurationDist, Minute, Problem, Schedule, ScheduledChunk, ScheduledTask,
+    SplitPolicy, Task, TaskId, TimeWindow,
+};
+use crate::objective::{ObjectiveVector, ObjectiveWeights};
+use crate::propagate::Conflict;
+use crate::solver::{SolveStats, SolverConfig, conflict, right_shift, solve_with_warm_start};
+use crate::uncertainty::span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScheduleEvent {
+    ProgressUpdate {
+        task_id: TaskId,
+        progress_done: Minute,
+    },
+    DurationOverrun {
+        task_id: TaskId,
+        new_remaining: Minute,
+    },
+    NewTask(Task),
+    CancelTask(TaskId),
+    CalendarBlockAdded(TimeWindow),
+    DeadlineChanged {
+        task_id: TaskId,
+        new_deadline: Option<Deadline>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReschedulePolicy {
+    RightShiftOnly,
+    Adaptive {
+        stability_weight: f64,
+        iterations: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RescheduleResult {
+    pub schedule: Schedule,
+    /// Evaluated on remaining work plus the locked historical placements.
+    pub objective: ObjectiveVector,
+    pub stability_cost: f64,
+    pub used_full_reopt: bool,
+    pub stats: Option<SolveStats>,
+}
+
+fn historical(schedule: &Schedule, id: TaskId, now: Minute) -> Vec<ScheduledChunk> {
+    let mut chunks: Vec<_> = schedule
+        .get(id)
+        .into_iter()
+        .flat_map(|p| &p.chunks)
+        .filter(|c| c.start < now && c.start <= c.end)
+        .map(|c| ScheduledChunk {
+            start: c.start,
+            end: c.end.min(now),
+        })
+        .collect();
+    chunks.sort_unstable_by_key(|c| (c.start, c.end));
+    chunks
+}
+
+fn work(chunks: &[ScheduledChunk]) -> i128 {
+    chunks.iter().map(|c| span(c.start, c.end)).sum()
+}
+
+fn freeze_progress(task: &mut Task, previous: &[ScheduledChunk], advance_checkpoint: bool) {
+    if let Some(first) = previous.first() {
+        if advance_checkpoint || !task.locked {
+            let elapsed = work(previous).clamp(0, i128::from(Minute::MAX)) as Minute;
+            task.progress_done = task
+                .progress_done
+                .max(elapsed.min(task.duration.expected_minutes().max(0)));
+        }
+        task.locked = true;
+        task.fixed_start = Some(first.start);
+    }
+}
+
+/// Apply events in order. Calendar blocks apply prospectively during repair;
+/// observed placements before `now` are retained even if a block covers them.
+pub fn apply_events(
+    problem: &mut Problem,
+    baseline: &Schedule,
+    now: Minute,
+    events: &[ScheduleEvent],
+) {
+    for t in &mut problem.tasks {
+        freeze_progress(t, &historical(baseline, t.id, now), true);
+    }
+    for event in events {
+        match event {
+            ScheduleEvent::ProgressUpdate {
+                task_id,
+                progress_done,
+            } => {
+                if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *task_id) {
+                    t.progress_done = (*progress_done).max(0);
+                    if t.remaining_duration() == 0 {
+                        t.locked = true;
+                        t.fixed_start.get_or_insert(now);
+                    }
+                }
+            }
+            ScheduleEvent::DurationOverrun {
+                task_id,
+                new_remaining,
+            } => {
+                if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *task_id) {
+                    t.duration = DurationDist::Deterministic(
+                        t.progress_done
+                            .max(0)
+                            .saturating_add((*new_remaining).max(0)),
+                    );
+                }
+            }
+            ScheduleEvent::NewTask(t) => problem.tasks.push(t.clone()),
+            ScheduleEvent::CancelTask(id) => {
+                let previous = historical(baseline, *id, now);
+                if previous.is_empty() {
+                    problem.tasks.retain(|t| t.id != *id);
+                } else if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *id) {
+                    t.duration = DurationDist::Deterministic(t.progress_done.max(0));
+                    t.deadline = None;
+                    t.study_plan = None;
+                }
+                problem
+                    .dependencies
+                    .retain(|d| d.from != *id && d.to != *id);
+            }
+            ScheduleEvent::CalendarBlockAdded(window) => problem.calendar.block_window(*window),
+            ScheduleEvent::DeadlineChanged {
+                task_id,
+                new_deadline,
+            } => {
+                if let Some(t) = problem.tasks.iter_mut().find(|t| t.id == *task_id) {
+                    t.deadline = *new_deadline;
+                }
+            }
+        }
+    }
+}
+
+struct Frozen {
+    index: usize,
+    chunks: Vec<ScheduledChunk>,
+    remaining: Minute,
+}
+
+fn prepare(
+    problem: &Problem,
+    baseline: &Schedule,
+    now: Minute,
+) -> Result<(Problem, Schedule), Conflict> {
+    let mut problem = problem.clone();
+    let mut baseline = baseline.clone();
+    let mut frozen = Vec::new();
+    let mut free = problem.calendar.clone();
+    if problem.horizon_start < now {
+        free.block_window(TimeWindow {
+            start: problem.horizon_start,
+            end: now,
+        });
+    }
+    for (i, t) in problem.tasks.iter_mut().enumerate() {
+        let chunks = historical(&baseline, t.id, now);
+        if chunks.is_empty() {
+            if t.remaining_duration() == 0 && t.locked {
+                let at = *t.fixed_start.get_or_insert(now.max(t.release));
+                replace(
+                    &mut baseline,
+                    t.id,
+                    vec![ScheduledChunk { start: at, end: at }],
+                );
+            } else {
+                t.release = t.release.max(now);
+                if t.fixed_start.is_some() || t.locked {
+                    if let Some(start) = t
+                        .fixed_start
+                        .filter(|_| !t.locked && t.split == SplitPolicy::NonPreemptible)
+                    {
+                        let end = start.checked_add(t.remaining_duration()).ok_or_else(|| {
+                            conflict("fixed task finish overflows minute range", vec![t.id])
+                        })?;
+                        free.block_window(TimeWindow { start, end });
+                    } else if let Some(p) = baseline.get(t.id) {
+                        for chunk in &p.chunks {
+                            free.block_window(TimeWindow {
+                                start: chunk.start,
+                                end: chunk.end,
+                            });
+                        }
+                    } else if let Some(start) = t
+                        .fixed_start
+                        .filter(|_| t.split == SplitPolicy::NonPreemptible)
+                    {
+                        let end = start.checked_add(t.remaining_duration()).ok_or_else(|| {
+                            conflict("fixed task finish overflows minute range", vec![t.id])
+                        })?;
+                        free.block_window(TimeWindow { start, end });
+                    }
+                }
+            }
+        } else {
+            freeze_progress(t, &chunks, false);
+            frozen.push(Frozen {
+                index: i,
+                chunks,
+                remaining: t.remaining_duration(),
+            });
+        }
+    }
+
+    // Reserve running non-preemptible work before planning any split continuation.
+    frozen.sort_by_key(|f| {
+        (
+            problem.tasks[f.index].split != SplitPolicy::NonPreemptible,
+            problem.tasks[f.index].fixed_start,
+        )
+    });
+    let mut historical_windows = problem.calendar.availability().to_vec();
+    for Frozen {
+        index,
+        mut chunks,
+        remaining,
+    } in frozen
+    {
+        let task = &mut problem.tasks[index];
+        if task.split == SplitPolicy::NonPreemptible && remaining > 0 {
+            let end = now.checked_add(remaining).ok_or_else(|| {
+                conflict("running task finish overflows minute range", vec![task.id])
+            })?;
+            if !free.is_available(now, end) {
+                return Err(conflict(
+                    "running non-preemptible task conflicts with future availability",
+                    vec![task.id],
+                ));
+            }
+            chunks[0].end = end;
+        } else if let SplitPolicy::Preemptible {
+            min_chunk,
+            max_chunk,
+            ..
+        } = task.split
+        {
+            if min_chunk <= 0 || max_chunk < min_chunk {
+                return Err(conflict(
+                    "invalid split bounds for locked work",
+                    vec![task.id],
+                ));
+            }
+            complete_split(
+                &mut chunks,
+                &free,
+                baseline.get(task.id),
+                now,
+                remaining,
+                min_chunk,
+                max_chunk,
+            )
+            .ok_or_else(|| {
+                conflict("locked split task has no valid continuation", vec![task.id])
+            })?;
+            if let SplitPolicy::Preemptible { min_chunk, .. } = &mut task.split {
+                for c in &chunks {
+                    if c.start < now {
+                        *min_chunk = (*min_chunk).min(c.end.saturating_sub(c.start).max(1));
+                    }
+                }
+            }
+        }
+        for c in &chunks {
+            if c.start < now {
+                historical_windows.push(TimeWindow {
+                    start: c.start,
+                    end: c.end.min(now),
+                });
+            }
+            free.block_window(TimeWindow {
+                start: c.start.max(now),
+                end: c.end,
+            });
+        }
+        let duration = Minute::try_from(work(&chunks))
+            .map_err(|_| conflict("locked duration overflows minute range", vec![task.id]))?;
+        task.duration = DurationDist::Deterministic(duration);
+        task.progress_done = 0;
+        replace(&mut baseline, task.id, chunks);
+    }
+    problem.calendar = Calendar::new(historical_windows, problem.calendar.energy_slots().to_vec());
+    Ok((problem, baseline))
+}
+
+fn replace(baseline: &mut Schedule, task_id: TaskId, chunks: Vec<ScheduledChunk>) {
+    let placed = ScheduledTask { task_id, chunks };
+    if let Some(i) = baseline.tasks.iter().position(|p| p.task_id == task_id) {
+        baseline.tasks[i] = placed;
+    } else {
+        baseline.tasks.push(placed);
+    }
+}
+
+fn complete_split(
+    past: &mut Vec<ScheduledChunk>,
+    free: &Calendar,
+    baseline: Option<&ScheduledTask>,
+    now: Minute,
+    remaining: Minute,
+    min: Minute,
+    max: Minute,
+) -> Option<()> {
+    let last = *past.last()?;
+    let length = Minute::try_from(span(last.start, last.end)).ok()?;
+    // Keep existing reservations if the remaining amount hasn't changed.
+    if let Some(old) = baseline {
+        let mut future: Vec<_> = old.chunks.iter().filter(|c| c.end > now).copied().collect();
+        future.sort_unstable_by_key(|c| c.start);
+        let elapsed = if let Some(c) = future.first().filter(|c| c.start < now) {
+            span(c.start, now)
+        } else {
+            0
+        };
+        if work(&future) - elapsed == i128::from(remaining)
+            && future
+                .iter()
+                .all(|c| free.is_available(c.start.max(now), c.end))
+        {
+            if elapsed > 0 {
+                past.pop();
+            }
+            past.extend(future);
+            return Some(());
+        }
+    }
+    let min_continuation = if last.end == now && remaining > 0 {
+        min.saturating_sub(length).max(0)
+    } else {
+        0
+    };
+    let limit = if last.end != now || remaining == 0 {
+        0
+    } else {
+        free.availability()
+            .iter()
+            .find(|w| w.start <= now && now < w.end)
+            .map_or(0, |w| {
+                w.end
+                    .saturating_sub(now)
+                    .min(max.saturating_sub(length))
+                    .min(remaining)
+            })
+    };
+    if min_continuation > limit {
+        return None;
+    }
+    let preferred = baseline
+        .and_then(|p| p.chunks.iter().find(|c| c.start == last.start))
+        .map_or(min_continuation, |c| c.end.saturating_sub(now))
+        .clamp(min_continuation, limit);
+    for extension in std::iter::once(preferred).chain(min_continuation..=limit) {
+        let Some(continuation) = free.earliest_preemptible_finish(
+            now.checked_add(extension)?,
+            remaining - extension,
+            min,
+            max,
+        ) else {
+            continue;
+        };
+        if extension > 0 {
+            past.last_mut()?.end = now.checked_add(extension)?;
+        }
+        past.extend(continuation.into_iter().map(|w| ScheduledChunk {
+            start: w.start,
+            end: w.end,
+        }));
+        return Some(());
+    }
+    None
+}
+
+pub fn reschedule(
+    problem: &Problem,
+    baseline: &Schedule,
+    now: Minute,
+    policy: ReschedulePolicy,
+    weights: &ObjectiveWeights,
+    seed: u64,
+) -> Result<RescheduleResult, Conflict> {
+    let (working, reservations) = prepare(problem, baseline, now)?;
+    let repaired = right_shift(&working, &reservations, weights)?;
+    let feasible = repaired.1.is_feasible();
+    let unchanged_tardiness = working.tasks.iter().all(|t| {
+        let Some(due) = t.deadline else {
+            return true;
+        };
+        let late = |schedule: &Schedule| {
+            schedule
+                .get(t.id)
+                .and_then(ScheduledTask::end)
+                .map_or(0, |end| span(due.time, end).max(0))
+        };
+        late(&repaired.0) <= late(baseline)
+    });
+    let result = |(schedule, objective): (Schedule, ObjectiveVector), used_full_reopt, stats| {
+        RescheduleResult {
+            schedule,
+            stability_cost: objective.stability_cost,
+            objective,
+            used_full_reopt,
+            stats,
+        }
+    };
+    let ReschedulePolicy::Adaptive {
+        stability_weight,
+        iterations,
+    } = policy
+    else {
+        return if feasible {
+            Ok(result(repaired, false, None))
+        } else {
+            Err(repair_conflict(&working, &repaired.0))
+        };
+    };
+    if feasible && unchanged_tardiness {
+        return Ok(result(repaired, false, None));
+    }
+    let config = SolverConfig {
+        weights: ObjectiveWeights {
+            stability: stability_weight,
+            ..*weights
+        },
+        iterations,
+        seed,
+        baseline: Some(reservations),
+        ..SolverConfig::default()
+    };
+    match solve_with_warm_start(&working, &config, Some(&repaired.0)) {
+        Ok(best) => {
+            let output = if best.objective.scalarize(&config.weights)
+                < repaired.1.scalarize(&config.weights)
+            {
+                (best.schedule, best.objective)
+            } else {
+                repaired
+            };
+            Ok(result(output, true, Some(best.stats)))
+        }
+        Err(_) if feasible => Ok(result(repaired, true, None)),
+        Err(err) => Err(err),
+    }
+}
+
+fn repair_conflict(problem: &Problem, schedule: &Schedule) -> Conflict {
+    let mut tasks: Vec<_> = problem
+        .tasks
+        .iter()
+        .filter(|t| schedule.get(t.id).is_none())
+        .map(|t| t.id)
+        .collect();
+    if tasks.is_empty() {
+        tasks.extend(problem.tasks.iter().map(|t| t.id));
+    }
+    conflict(
+        "right-shift repair could not construct a feasible schedule",
+        tasks,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ContextTag, DeadlineKind, DepKind, Dependency};
+
+    fn task(id: usize, duration: Minute) -> Task {
+        Task {
+            id: TaskId(id),
+            name: format!("Task {id}"),
+            project: None,
+            context: ContextTag(0),
+            duration: DurationDist::Deterministic(duration),
+            progress_done: 0,
+            priority: 1.0,
+            release: 0,
+            deadline: None,
+            split: SplitPolicy::NonPreemptible,
+            cognitive_load: 0.0,
+            fixed_start: None,
+            study_plan: None,
+            locked: false,
+        }
+    }
+
+    fn problem(tasks: Vec<Task>) -> Problem {
+        Problem {
+            tasks,
+            horizon_start: 0,
+            horizon_end: 40,
+            dependencies: vec![],
+            study_plans: vec![],
+            calendar: Calendar::new(vec![TimeWindow { start: 0, end: 40 }], vec![]),
+        }
+    }
+
+    fn schedule(entries: &[(usize, Minute, Minute)]) -> Schedule {
+        Schedule {
+            tasks: entries
+                .iter()
+                .map(|&(id, start, end)| ScheduledTask {
+                    task_id: TaskId(id),
+                    chunks: vec![ScheduledChunk { start, end }],
+                })
+                .collect(),
+        }
+    }
+
+    fn position(schedule: &Schedule, id: usize) -> (Minute, Minute) {
+        let p = schedule.get(TaskId(id)).unwrap();
+        (p.start().unwrap(), p.end().unwrap())
+    }
+
+    #[test]
+    fn overrun_block_and_urgent_arrival_repair_without_moving_locked_history() {
+        let mut p = problem(vec![task(1, 5), task(2, 5), task(3, 5), task(4, 5)]);
+        p.dependencies.push(Dependency {
+            from: TaskId(2),
+            to: TaskId(3),
+            kind: DepKind::FinishToStart,
+            min_lag: 0,
+            max_lag: None,
+        });
+        let baseline = schedule(&[(1, 0, 5), (2, 5, 10), (3, 10, 15), (4, 35, 40)]);
+        let mut urgent = task(10, 1);
+        urgent.deadline = Some(Deadline {
+            time: 16,
+            kind: DeadlineKind::Hard,
+            tardiness_weight: 1.0,
+        });
+        apply_events(
+            &mut p,
+            &baseline,
+            8,
+            &[
+                ScheduleEvent::ProgressUpdate {
+                    task_id: TaskId(2),
+                    progress_done: 3,
+                },
+                ScheduleEvent::DurationOverrun {
+                    task_id: TaskId(2),
+                    new_remaining: 7,
+                },
+                ScheduleEvent::CalendarBlockAdded(TimeWindow { start: 2, end: 4 }),
+                ScheduleEvent::CalendarBlockAdded(TimeWindow { start: 16, end: 22 }),
+                ScheduleEvent::NewTask(urgent),
+            ],
+        );
+        assert!(p.tasks[0].locked && p.tasks[1].locked);
+        assert_eq!(p.tasks[0].remaining_duration(), 0);
+        assert_eq!(p.tasks[1].remaining_duration(), 7);
+        assert_eq!(p.tasks[1].fixed_start, Some(5));
+        let r = reschedule(
+            &p,
+            &baseline,
+            8,
+            ReschedulePolicy::Adaptive {
+                stability_weight: 4.0,
+                iterations: 50,
+            },
+            &ObjectiveWeights::default(),
+            9,
+        )
+        .unwrap();
+        assert!(r.objective.is_feasible());
+        assert!(!r.used_full_reopt);
+        assert!(r.stats.is_none());
+        assert_eq!(position(&r.schedule, 1), (0, 5));
+        assert_eq!(position(&r.schedule, 2), (5, 15));
+        assert_eq!(position(&r.schedule, 10), (15, 16));
+        assert_eq!(position(&r.schedule, 3), (22, 27));
+        assert_eq!(position(&r.schedule, 4), (35, 40));
+        assert_eq!(r.stability_cost, 12.0);
+    }
+
+    #[test]
+    fn adaptive_uses_stability_weight_to_trade_off_new_tardiness() {
+        let mut p = problem(vec![task(1, 5), task(2, 5), task(3, 5)]);
+        p.tasks[1].priority = 2.0;
+        let base = schedule(&[(1, 0, 5), (2, 10, 15), (3, 15, 20)]);
+        apply_events(
+            &mut p,
+            &base,
+            5,
+            &[
+                ScheduleEvent::CalendarBlockAdded(TimeWindow { start: 5, end: 14 }),
+                ScheduleEvent::DeadlineChanged {
+                    task_id: TaskId(3),
+                    new_deadline: Some(Deadline {
+                        time: 19,
+                        kind: DeadlineKind::Soft,
+                        tardiness_weight: 5.0,
+                    }),
+                },
+            ],
+        );
+        let weights = ObjectiveWeights::default();
+        let right =
+            reschedule(&p, &base, 5, ReschedulePolicy::RightShiftOnly, &weights, 7).unwrap();
+        let low = reschedule(
+            &p,
+            &base,
+            5,
+            ReschedulePolicy::Adaptive {
+                stability_weight: 0.1,
+                iterations: 50,
+            },
+            &weights,
+            7,
+        )
+        .unwrap();
+        let high = reschedule(
+            &p,
+            &base,
+            5,
+            ReschedulePolicy::Adaptive {
+                stability_weight: 100.0,
+                iterations: 50,
+            },
+            &weights,
+            7,
+        )
+        .unwrap();
+        assert!(low.used_full_reopt && low.stats.is_some());
+        assert_eq!(position(&low.schedule, 1), (0, 5));
+        assert_eq!(position(&low.schedule, 3), (14, 19));
+        assert!(low.objective.weighted_tardiness < right.objective.weighted_tardiness);
+        assert!(low.stability_cost > right.stability_cost);
+        assert_eq!(high.schedule, right.schedule);
+    }
+
+    #[test]
+    fn split_history_is_preserved_and_unstarted_cancellation_removes_dependencies() {
+        let mut study = task(2, 10);
+        study.split = SplitPolicy::Preemptible {
+            min_chunk: 4,
+            max_chunk: 6,
+            split_penalty: 1.0,
+        };
+        let mut p = problem(vec![study, task(3, 4)]);
+        p.calendar = Calendar::new(
+            vec![
+                TimeWindow { start: 0, end: 6 },
+                TimeWindow { start: 10, end: 14 },
+                TimeWindow { start: 15, end: 23 },
+            ],
+            vec![],
+        );
+        p.dependencies.push(Dependency {
+            from: TaskId(2),
+            to: TaskId(3),
+            kind: DepKind::FinishToStart,
+            min_lag: 0,
+            max_lag: None,
+        });
+        let mut base = schedule(&[(2, 0, 6), (3, 19, 23)]);
+        base.tasks[0]
+            .chunks
+            .push(ScheduledChunk { start: 15, end: 19 });
+        apply_events(
+            &mut p,
+            &base,
+            3,
+            &[
+                ScheduleEvent::CalendarBlockAdded(TimeWindow { start: 15, end: 19 }),
+                ScheduleEvent::CancelTask(TaskId(3)),
+            ],
+        );
+        assert!(p.dependencies.is_empty() && p.tasks.len() == 1);
+        let r = reschedule(
+            &p,
+            &base,
+            3,
+            ReschedulePolicy::RightShiftOnly,
+            &ObjectiveWeights::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            r.schedule.get(TaskId(2)).unwrap().chunks,
+            [
+                ScheduledChunk { start: 0, end: 6 },
+                ScheduledChunk { start: 10, end: 14 },
+            ]
+        );
+        assert!(r.schedule.get(TaskId(3)).is_none());
+    }
+
+    #[test]
+    fn right_shift_honors_maximum_lag_when_a_successor_is_blocked() {
+        let mut p = problem(vec![task(1, 2), task(2, 3)]);
+        p.dependencies.push(Dependency {
+            from: TaskId(1),
+            to: TaskId(2),
+            kind: DepKind::FinishToStart,
+            min_lag: 0,
+            max_lag: Some(1),
+        });
+        let base = schedule(&[(1, 10, 12), (2, 12, 15)]);
+        apply_events(
+            &mut p,
+            &base,
+            0,
+            &[ScheduleEvent::CalendarBlockAdded(TimeWindow {
+                start: 12,
+                end: 18,
+            })],
+        );
+        let r = reschedule(
+            &p,
+            &base,
+            0,
+            ReschedulePolicy::RightShiftOnly,
+            &ObjectiveWeights::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(position(&r.schedule, 1), (18, 20));
+        assert_eq!(position(&r.schedule, 2), (20, 23));
+    }
+
+    #[test]
+    fn reports_unavoidable_conflict_for_blackout_over_running_nonpreemptible_work() {
+        let mut p = problem(vec![task(1, 10)]);
+        let base = schedule(&[(1, 0, 10)]);
+        apply_events(
+            &mut p,
+            &base,
+            5,
+            &[ScheduleEvent::CalendarBlockAdded(TimeWindow {
+                start: 6,
+                end: 9,
+            })],
+        );
+        let err = reschedule(
+            &p,
+            &base,
+            5,
+            ReschedulePolicy::RightShiftOnly,
+            &ObjectiveWeights::default(),
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.involved_tasks, [TaskId(1)]);
+        assert!(err.message.contains("running non-preemptible"));
+        let p = problem(vec![]);
+        let r = reschedule(
+            &p,
+            &Schedule::default(),
+            5,
+            ReschedulePolicy::RightShiftOnly,
+            &ObjectiveWeights::default(),
+            0,
+        )
+        .unwrap();
+        assert!(r.schedule.tasks.is_empty());
+    }
+}
