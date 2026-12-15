@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test } from '@playwright/test';
+
+async function assertNoSeriousA11yViolations(page: import('@playwright/test').Page, label: string) {
+  const results = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+    .analyze();
+
+  const serious = results.violations.filter(
+    (v) => v.impact === 'critical' || v.impact === 'serious',
+  );
+
+  if (serious.length > 0) {
+    const details = serious
+      .map(
+        (v) =>
+          `[${v.impact}] ${v.id}: ${v.help}\n` +
+          v.nodes.map((n) => `  - ${n.target.join(' ')} :: ${n.failureSummary}`).join('\n'),
+      )
+      .join('\n');
+    throw new Error(`WCAG 2.1 AA violations in ${label}:\n${details}`);
+  }
+
+  expect(serious).toHaveLength(0);
+}
+
+test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
+  test('Onboarding modal and all five main views pass axe-core WCAG 2.1 AA', async ({ page }) => {
+    await page.goto('/');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+
+    // 1. Onboarding modal on first run
+    await expect(page.getByRole('dialog', { name: 'Configure your rhythm' })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Onboarding Modal');
+
+    // Load sample week via onboarding
+    await page.getByRole('button', { name: 'Load Sample Week' }).click();
+    await expect(page.getByRole('dialog', { name: 'Configure your rhythm' })).toBeHidden();
+
+    // 2. Today / Focus View
+    await expect(page.getByRole('heading', { name: 'Today & Focus', level: 1 })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Today View');
+
+    // 3. 7-Day Holistic Calendar View + Block Inspector
+    await nav.getByRole('button', { name: 'Calendar', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Calendar', level: 1 })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Calendar View (24h)');
+
+    await page.getByRole('button', { name: 'Waking (06–23)' }).click();
+    await assertNoSeriousA11yViolations(page, 'Calendar View (Waking)');
+
+    // Open a scheduled block to test BlockInspectorModal accessibility
+    const firstBlock = page.locator('div[aria-label="Mon schedule"] button').first();
+    await firstBlock.click();
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Block Inspector Modal');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toBeHidden();
+
+    // 4. Tasks & Projects View + Task Editor Modal
+    await nav.getByRole('button', { name: /Tasks/ }).click();
+    await expect(page.getByRole('heading', { name: 'Tasks & Projects', level: 1 })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Tasks View');
+
+    await page.getByRole('button', { name: 'New Task' }).click();
+    await expect(page.getByRole('dialog', { name: 'New Task' })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Task Editor Modal');
+    await page.getByRole('button', { name: 'Cancel' }).click();
+
+    // 5. Routines & Study Plans View
+    await nav.getByRole('button', { name: 'Routines', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Routines & Study Plans', level: 1 })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Routines View');
+
+    // 6. Settings View
+    await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
+    await assertNoSeriousA11yViolations(page, 'Settings View');
+  });
+
+  test('Interactive execution logging, dynamic replan, and task creation work end-to-end', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+
+    await page.getByRole('button', { name: 'Load Sample Week' }).click();
+
+    // Log progress in Session Execution Logger
+    await page.getByRole('button', { name: 'Log Progress' }).click();
+    await expect(page.getByRole('status')).toContainText('Progress logged');
+
+    // Dynamic Replan with an urgent task
+    await page.getByLabel('Task Title').fill('Verify MILP warm-start');
+    await page.getByRole('button', { name: 'Replan Schedule' }).click();
+    await expect(page.getByRole('status')).toContainText('Schedule replanned');
+
+    // Verify new urgent task appears in Tasks view
+    await nav.getByRole('button', { name: /Tasks/ }).click();
+    await expect(page.getByText('Verify MILP warm-start')).toBeVisible();
+
+    // Toggle chronotype in Settings
+    await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('button', { name: /Early Bird/ }).click();
+    await expect(page.getByRole('button', { name: /Early Bird/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+});
