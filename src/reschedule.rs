@@ -10,6 +10,8 @@ use statrs::distribution::{Beta, ContinuousCDF};
 
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // Keep the public NewTask constructor by value.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ScheduleEvent {
     ProgressUpdate {
         task_id: TaskId,
@@ -50,6 +52,7 @@ pub struct RescheduleResult {
 /// Online estimate of the multiplicative duration bias. Supply each observed
 /// task once, using its original, unadjusted estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BiasTracker {
     ema: f64,
     observations: usize,

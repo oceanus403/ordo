@@ -35,6 +35,7 @@ pub(crate) struct Trajectory {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PhysiologicalState {
     pub sleep_debt_min: f64,
     pub circadian_shift_min: f64,

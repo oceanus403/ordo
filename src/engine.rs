@@ -48,6 +48,7 @@ impl Default for EngineConfig {
 
 /// An observed interval, not an inference from a scheduled booking.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExecutedInterval {
     pub task_id: Option<TaskId>,
     pub start: Minute,
@@ -58,6 +59,7 @@ pub struct ExecutedInterval {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Observation {
     effort: f64,
     chunks: Vec<ScheduledChunk>,
@@ -118,6 +120,23 @@ pub struct OrdoEngine {
     pub(crate) admission_retries: usize,
 }
 
+/// Runtime history separate from the user-editable problem and engine configuration.
+/// Resume using the same time origin and stable task identifiers.
+#[cfg(feature = "serde")]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EngineCheckpoint {
+    pub schedule: Schedule,
+    pub physiological_state: PhysiologicalState,
+    pub now_minute: Minute,
+    bias: BiasTracker,
+    revised_estimates: HashSet<TaskId>,
+    observed: HashMap<TaskId, Observation>,
+    last_work_end: Option<Minute>,
+    continuous_work: Minute,
+    work_by_day: HashMap<Minute, Minute>,
+    work_history: Vec<Work>,
+}
+
 impl OrdoEngine {
     pub fn new(problem: Problem, config: EngineConfig) -> Self {
         Self {
@@ -148,6 +167,41 @@ impl OrdoEngine {
     }
     pub fn bias_factor(&self) -> f64 {
         self.bias.factor()
+    }
+
+    #[cfg(feature = "serde")]
+    pub fn resume(problem: Problem, config: EngineConfig, checkpoint: EngineCheckpoint) -> Self {
+        Self {
+            problem,
+            config,
+            schedule: checkpoint.schedule,
+            state: checkpoint.physiological_state,
+            last_observed: checkpoint.now_minute,
+            bias: checkpoint.bias,
+            revised_estimates: checkpoint.revised_estimates,
+            observed: checkpoint.observed,
+            last_work_end: checkpoint.last_work_end,
+            continuous_work: checkpoint.continuous_work,
+            work_by_day: checkpoint.work_by_day,
+            work_history: checkpoint.work_history,
+            admission_retries: 0,
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    pub fn into_checkpoint(self) -> EngineCheckpoint {
+        EngineCheckpoint {
+            schedule: self.schedule,
+            physiological_state: self.state,
+            now_minute: self.last_observed,
+            bias: self.bias,
+            revised_estimates: self.revised_estimates,
+            observed: self.observed,
+            last_work_end: self.last_work_end,
+            continuous_work: self.continuous_work,
+            work_by_day: self.work_by_day,
+            work_history: self.work_history,
+        }
     }
 
     /// Progress in effective minutes, including progress present at construction.

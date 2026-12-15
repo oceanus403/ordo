@@ -8,9 +8,13 @@ license = "AGPL-3.0-only"
 [lib]
 path = "src/lib.rs"
 
+[features]
+serde = ["dep:serde"]
+
 [dependencies]
 good_lp = { version = "1", default-features = false, features = ["highs"] }
 rand = "0.9"
 rand_distr = "0.5"
 rayon = "1"
+serde = { version = "1", features = ["derive"], optional = true }
 statrs = "0.18"
