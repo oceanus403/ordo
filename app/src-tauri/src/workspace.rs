@@ -98,12 +98,17 @@ impl Chronotype {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspaceSettings {
     pub horizon_days: usize,
     pub holistic_enabled: bool,
     pub chronotype: Chronotype,
     pub sustainable_caps: bool,
     pub onboarding_completed: bool,
+    pub target_sleep_min: Minute,
+    pub min_sleep_min: Minute,
+    pub sustainable_focus_cap_min: Minute,
+    pub ideal_deep_session_min: Minute,
 }
 
 impl Default for WorkspaceSettings {
@@ -114,6 +119,10 @@ impl Default for WorkspaceSettings {
             chronotype: Chronotype::Default,
             sustainable_caps: false,
             onboarding_completed: false,
+            target_sleep_min: 480,
+            min_sleep_min: 420,
+            sustainable_focus_cap_min: 120,
+            ideal_deep_session_min: 75,
         }
     }
 }
@@ -122,6 +131,12 @@ impl Default for WorkspaceSettings {
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
+    #[serde(default = "default_project_color")]
+    pub color: String,
+}
+
+fn default_project_color() -> String {
+    "#1d4e56".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +149,8 @@ pub struct Recurrence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceStudyPlan {
     pub release: Minute,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     #[serde(flatten)]
     pub plan: StudyPlan,
 }
@@ -162,6 +179,25 @@ pub struct WorkspaceState {
     pub execution_log: Vec<ExecutedInterval>,
     pub generated_tasks: Vec<Task>,
     pub next_id: usize,
+    pub calendar_labels: Vec<CalendarLabel>,
+    pub last_scheduled_at: Option<Minute>,
+    pub progress: Vec<TaskProgress>,
+    pub mean_productivity: f64,
+    pub circadian_alertness: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TaskProgress {
+    pub id: TaskId,
+    pub effort: Minute,
+    pub completed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalendarLabel {
+    pub window: TimeWindow,
+    pub title: String,
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +213,10 @@ pub struct Workspace {
     bias_factor: f64,
     execution_log: Vec<ExecutedInterval>,
     next_id: usize,
+    #[serde(default)]
+    calendar_labels: Vec<CalendarLabel>,
+    #[serde(default)]
+    last_scheduled_at: Option<Minute>,
 }
 
 impl Default for Workspace {
@@ -193,6 +233,8 @@ impl Default for Workspace {
             bias_factor: 1.0,
             execution_log: Vec::new(),
             next_id: DAILY_NEED_SLOTS,
+            calendar_labels: Vec::new(),
+            last_scheduled_at: None,
         }
     }
 }
@@ -200,6 +242,33 @@ impl Default for Workspace {
 impl Workspace {
     pub fn state(&self) -> WorkspaceState {
         let (generated_tasks, _) = self.materialize(0);
+        let progress = self
+            .tasks
+            .iter()
+            .chain(&generated_tasks)
+            .map(|task| TaskProgress {
+                id: task.id,
+                effort: if self.engine.task_completed(task.id) {
+                    self.engine
+                        .effective_effort(task)
+                        .max(task.duration.expected_minutes())
+                } else {
+                    self.engine.effective_effort(task)
+                },
+                completed: self.engine.task_completed(task.id),
+            })
+            .collect();
+        let now = self.engine.now_minute;
+        let mean_productivity =
+            if self.settings.holistic_enabled && !self.engine.schedule.tasks.is_empty() {
+                let mut problem = self.engine(now).problem().clone();
+                problem.horizon_start = now;
+                problem.initial_physiology = Some(self.engine.physiological_state);
+                ordo::physiology::evaluate_physiology(&problem, &self.engine.schedule)
+                    .mean_task_productivity
+            } else {
+                0.0
+            };
         WorkspaceState {
             projects: self.projects.clone(),
             tasks: self.tasks.clone(),
@@ -215,6 +284,11 @@ impl Workspace {
             execution_log: self.execution_log.clone(),
             generated_tasks,
             next_id: self.next_id,
+            calendar_labels: self.calendar_labels.clone(),
+            last_scheduled_at: self.last_scheduled_at,
+            progress,
+            mean_productivity,
+            circadian_alertness: self.profile().circadian_alertness(now.rem_euclid(DAY)),
         }
     }
 
@@ -232,6 +306,15 @@ impl Workspace {
 
     fn invalidate_schedule(&mut self) {
         self.engine.schedule = Schedule::default();
+        self.last_scheduled_at = None;
+    }
+
+    fn profile(&self) -> HolisticProfile {
+        HolisticProfile {
+            target_sleep_min: self.settings.target_sleep_min,
+            min_sleep_min: self.settings.min_sleep_min,
+            ..self.settings.chronotype.profile()
+        }
     }
 
     fn materialize(&self, at: Minute) -> (Vec<Task>, Vec<Dependency>) {
@@ -240,9 +323,7 @@ impl Workspace {
         if self.settings.holistic_enabled {
             let mut first_id = 0;
             tasks.extend(
-                self.settings
-                    .chronotype
-                    .profile()
+                self.profile()
                     .materialize_daily_needs(self.settings.horizon_days, &mut first_id),
             );
         }
@@ -257,7 +338,10 @@ impl Workspace {
         tasks.retain(|task| task.deadline.is_none_or(|deadline| deadline.time > at));
         for entry in &self.study_plans {
             let mut id = entry.plan.id.0 + 1;
-            let (sessions, edges) = entry.plan.materialize(entry.release, &mut id);
+            let (mut sessions, edges) = entry.plan.materialize(entry.release, &mut id);
+            for task in &mut sessions {
+                task.project = entry.project_id;
+            }
             tasks.extend(sessions);
             dependencies.extend(edges);
         }
@@ -268,7 +352,7 @@ impl Workspace {
         let (mut tasks, mut dependencies) = self.materialize(omit_generated_before);
         tasks.extend(self.tasks.iter().cloned());
         dependencies.extend_from_slice(&self.dependencies);
-        let profile = self.settings.chronotype.profile();
+        let profile = self.profile();
         let problem = Problem {
             horizon_start: 0,
             horizon_end: self.horizon_end(),
@@ -285,8 +369,12 @@ impl Workspace {
                 .map(|entry| entry.plan.clone())
                 .collect(),
             execution_profile: HumanExecutionProfile {
+                ideal_deep_session_min: self.settings.ideal_deep_session_min,
                 hard_constraints: if self.settings.sustainable_caps {
-                    HardHumanConstraints::sustainable()
+                    HardHumanConstraints {
+                        max_continuous_work_min: Some(self.settings.sustainable_focus_cap_min),
+                        ..HardHumanConstraints::sustainable()
+                    }
                 } else {
                     HardHumanConstraints::default()
                 },
@@ -305,9 +393,25 @@ impl Workspace {
     }
 
     pub fn create_project(&mut self, name: String) -> WorkspaceResult<ProjectId> {
+        self.create_colored_project(name, default_project_color())
+    }
+
+    pub fn create_colored_project(
+        &mut self,
+        name: String,
+        color: String,
+    ) -> WorkspaceResult<ProjectId> {
         validate_name(&name)?;
+        if color.len() != 7
+            || !color.starts_with('#')
+            || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            return Err(WorkspaceError::invalid(
+                "project color must be a hexadecimal RGB color",
+            ));
+        }
         let id = ProjectId(self.allocate(1)?);
-        self.projects.push(Project { id, name });
+        self.projects.push(Project { id, name, color });
         Ok(id)
     }
 
@@ -323,6 +427,11 @@ impl Workspace {
             }
         }
         self.invalidate_schedule();
+        for plan in &mut self.study_plans {
+            if plan.project_id == Some(id) {
+                plan.project_id = None;
+            }
+        }
         Ok(())
     }
 
@@ -357,6 +466,20 @@ impl Workspace {
         *existing = task;
         self.dependencies.retain(|edge| edge.to != id);
         self.dependencies.extend(edges);
+        self.invalidate_schedule();
+        Ok(())
+    }
+
+    pub fn set_task_completion(&mut self, id: TaskId, completed: bool) -> WorkspaceResult<()> {
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == id)
+            .ok_or_else(|| WorkspaceError::invalid("unknown task ID"))?;
+        if !completed {
+            task.progress_done = 0;
+        }
+        self.engine.set_task_completion(id, completed);
         self.invalidate_schedule();
         Ok(())
     }
@@ -467,8 +590,19 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn create_study_plan(&mut self, mut plan: StudyPlan) -> WorkspaceResult<StudyPlanId> {
+    pub fn create_study_plan(&mut self, plan: StudyPlan) -> WorkspaceResult<StudyPlanId> {
+        self.create_project_study_plan(plan, None)
+    }
+
+    pub fn create_project_study_plan(
+        &mut self,
+        mut plan: StudyPlan,
+        project_id: Option<ProjectId>,
+    ) -> WorkspaceResult<StudyPlanId> {
         validate_name(&plan.name)?;
+        if project_id.is_some_and(|id| !self.projects.iter().any(|p| p.id == id)) {
+            return Err(WorkspaceError::invalid("unknown project ID"));
+        }
         let release = self.engine.now_minute;
         if plan.session_count == 0
             || plan.session_count > MAX_DAYS
@@ -484,7 +618,11 @@ impl Workspace {
         }
         plan.id = StudyPlanId(self.allocate(1 + plan.session_count)?);
         let id = plan.id;
-        self.study_plans.push(WorkspaceStudyPlan { release, plan });
+        self.study_plans.push(WorkspaceStudyPlan {
+            release,
+            plan,
+            project_id,
+        });
         self.invalidate_schedule();
         Ok(id)
     }
@@ -505,6 +643,15 @@ impl Workspace {
         {
             return Err(WorkspaceError::invalid(
                 "horizon must be 1–366 days and include the workspace clock",
+            ));
+        }
+        if !(360..=720).contains(&settings.min_sleep_min)
+            || !(settings.min_sleep_min..=720).contains(&settings.target_sleep_min)
+            || !(15..=240).contains(&settings.sustainable_focus_cap_min)
+            || !(15..=240).contains(&settings.ideal_deep_session_min)
+        {
+            return Err(WorkspaceError::invalid(
+                "invalid sleep or focus preferences",
             ));
         }
         let planning_changed = WorkspaceSettings {
@@ -534,7 +681,19 @@ impl Workspace {
             |block| *block == window,
             "calendar block",
         )?;
+        self.calendar_labels.retain(|label| label.window != window);
         self.invalidate_schedule();
+        Ok(())
+    }
+
+    pub fn label_calendar_block(&mut self, label: CalendarLabel) -> WorkspaceResult<()> {
+        validate_name(&label.title)?;
+        if !matches!(label.kind.as_str(), "Meeting" | "Blocked")
+            || !self.calendar_blocks.contains(&label.window)
+        {
+            return Err(WorkspaceError::invalid("invalid calendar label"));
+        }
+        self.calendar_labels.push(label);
         Ok(())
     }
 
@@ -542,6 +701,7 @@ impl Workspace {
         let mut engine = self.engine(self.engine.now_minute);
         let schedule = engine.plan()?.schedule;
         self.capture(engine);
+        self.last_scheduled_at = Some(self.engine.now_minute);
         Ok(schedule)
     }
 
@@ -550,6 +710,47 @@ impl Workspace {
         engine.record_execution(&intervals)?;
         self.capture(engine);
         self.execution_log.extend(intervals);
+        Ok(())
+    }
+
+    pub fn advance_clock(&mut self, now: Minute) -> WorkspaceResult<()> {
+        if now == self.engine.now_minute {
+            return Ok(());
+        }
+        self.record_execution(vec![ExecutedInterval {
+            task_id: None,
+            start: self.engine.now_minute,
+            end: now,
+            effective_effort_done: 0.0,
+            completed: false,
+        }])
+    }
+
+    pub fn record_overrun(&mut self, id: TaskId, extra: Minute) -> WorkspaceResult<()> {
+        let task = self
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .ok_or_else(|| WorkspaceError::invalid("overrun requires an editable task"))?;
+        if extra <= 0 || self.engine.task_completed(id) {
+            return Err(WorkspaceError::invalid(
+                "overrun requires positive extra effort on an unfinished task",
+            ));
+        }
+        let remaining = task
+            .duration
+            .expected_minutes()
+            .saturating_sub(self.engine.effective_effort(task))
+            .max(0);
+        let now = self.engine.now_minute;
+        self.dynamic_replan(
+            now,
+            vec![ScheduleEvent::DurationOverrun {
+                task_id: id,
+                new_remaining: remaining.saturating_add(extra),
+            }],
+        )?
+        .map_err(WorkspaceError::from)?;
         Ok(())
     }
 
@@ -608,6 +809,7 @@ impl Workspace {
             }
         }
         draft.capture(engine);
+        draft.last_scheduled_at = result.is_ok().then_some(now_minute);
         *self = draft;
         Ok(result.map(|result| result.schedule))
     }
@@ -617,8 +819,39 @@ impl Workspace {
             .suggest_gap_dispatch(now_minute, until_minute)
     }
 
+    pub fn gap_suggestion(&self) -> Option<GapSuggestion> {
+        let now = self.engine.now_minute;
+        let engine = self.engine(now);
+        let (id, duration) =
+            engine.suggest_gap_dispatch_with_duration(now, (now + 60).min(self.horizon_end()))?;
+        let task = engine.problem().tasks.iter().find(|t| t.id == id)?;
+        let alertness = self.profile().circadian_alertness(now.rem_euclid(DAY));
+        Some(GapSuggestion {
+            task_id: id,
+            task_name: task.name.clone(),
+            project_id: task.project,
+            recommended_start: now,
+            recommended_end: now + duration,
+            duration_min: duration,
+            cognitive_load: task.cognitive_load,
+            fit_score: ((1.0 - (alertness - task.cognitive_load).abs() * 0.45) * 100.0).round()
+                as u8,
+            reason: "Fits the available gap without displacing booked work or recovery.",
+        })
+    }
+
     pub fn load_sample_workspace(&mut self) -> WorkspaceResult<()> {
+        self.load_sample_with_settings(None)
+    }
+
+    pub fn load_sample_with_settings(
+        &mut self,
+        settings: Option<WorkspaceSettings>,
+    ) -> WorkspaceResult<()> {
         let mut sample = Self::default();
+        if let Some(settings) = settings {
+            sample.update_settings(settings)?;
+        }
         let site = sample.create_project("Portfolio refresh".into())?;
         let reading = sample.create_project("Reading group".into())?;
         let outline = sample.create_task(
@@ -701,6 +934,19 @@ impl Workspace {
     pub fn reset_workspace(&mut self) {
         *self = Self::default();
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapSuggestion {
+    task_id: TaskId,
+    task_name: String,
+    project_id: Option<ProjectId>,
+    recommended_start: Minute,
+    recommended_end: Minute,
+    duration_min: Minute,
+    cognitive_load: f64,
+    fit_score: u8,
+    reason: &'static str,
 }
 
 fn sample_task(name: &str, duration: Minute) -> Task {
@@ -1008,6 +1254,7 @@ mod tests {
                 chronotype: Chronotype::NightOwl,
                 sustainable_caps: true,
                 onboarding_completed: true,
+                ..WorkspaceSettings::default()
             })
             .unwrap();
         let window = TimeWindow {
@@ -1239,5 +1486,57 @@ mod tests {
             .record_execution(vec![observation(ready, start, start + 30)])
             .unwrap();
         assert_eq!(workspace.get_gap_dispatch(start + 30, start + 60), None);
+    }
+
+    #[test]
+    fn desktop_workspace_snapshot_keeps_metadata_and_progress_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = WorkspaceStore::open(directory.path().into()).unwrap();
+        assert!(store.workspace().gap_suggestion().is_none());
+        let window = TimeWindow {
+            start: 60,
+            end: 120,
+        };
+        let id = store
+            .edit(|workspace| {
+                assert!(
+                    workspace
+                        .create_colored_project("Invalid".into(), "red".into())
+                        .is_err()
+                );
+                let project = workspace.create_colored_project("Work".into(), "#204050".into())?;
+                workspace.add_calendar_block(window)?;
+                workspace.label_calendar_block(CalendarLabel {
+                    window,
+                    title: "Review".into(),
+                    kind: "Meeting".into(),
+                })?;
+                let id = workspace.create_task(
+                    Task {
+                        project: Some(project),
+                        release: 0,
+                        ..sample_task("Draft", 20)
+                    },
+                    vec![],
+                )?;
+                let suggestion = workspace.gap_suggestion().unwrap();
+                assert_eq!(suggestion.task_id, id);
+                assert_eq!(suggestion.duration_min, 20);
+                workspace.set_task_completion(id, true)?;
+                assert!(workspace.gap_suggestion().is_none());
+                Ok(id)
+            })
+            .unwrap();
+        let mut reopened = WorkspaceStore::open(directory.path().into()).unwrap();
+        let state = serde_json::to_value(reopened.workspace().state()).unwrap();
+        assert_eq!(state["projects"][0]["color"], "#204050");
+        assert_eq!(state["calendar_labels"][0]["title"], "Review");
+        assert_eq!(state["tasks"][0]["duration"]["deterministic"], 20);
+        assert_eq!(state["progress"][0]["completed"], true);
+        assert_eq!(state["progress"][0]["effort"], 20);
+        reopened
+            .edit(|workspace| workspace.set_task_completion(id, false))
+            .unwrap();
+        assert!(!reopened.workspace().state().progress[0].completed);
     }
 }

@@ -4,13 +4,16 @@
   "version": "0.1.0",
   "identifier": "com.oceanus403.ordo",
   "build": {
+    "beforeDevCommand": "pnpm dev --port 5173 --strictPort",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173"
   },
   "app": {
     "windows": [{ "label": "main", "title": "Ordo" }],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:5173; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

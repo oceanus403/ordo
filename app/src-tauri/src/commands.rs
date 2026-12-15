@@ -9,8 +9,8 @@ use ordo::{
 use tauri::{Manager, State};
 
 use crate::workspace::{
-    Prerequisite, WorkspaceError, WorkspaceResult, WorkspaceSettings, WorkspaceState,
-    WorkspaceStore,
+    CalendarLabel, GapSuggestion, Prerequisite, WorkspaceError, WorkspaceResult, WorkspaceSettings,
+    WorkspaceState, WorkspaceStore,
 };
 
 pub type AppState = Arc<Mutex<WorkspaceStore>>;
@@ -39,9 +39,10 @@ pub async fn get_workspace_state(state: State<'_, AppState>) -> WorkspaceResult<
 pub async fn create_project(
     state: State<'_, AppState>,
     name: String,
+    color: String,
 ) -> WorkspaceResult<ProjectId> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.create_project(name))
+        store.edit(|workspace| workspace.create_colored_project(name, color))
     })
     .await
 }
@@ -71,9 +72,17 @@ pub async fn update_task(
     state: State<'_, AppState>,
     task: Task,
     prerequisites: Vec<Prerequisite>,
+    completed: Option<bool>,
 ) -> WorkspaceResult<()> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.update_task(task, prerequisites))
+        store.edit(|workspace| {
+            let id = task.id;
+            workspace.update_task(task, prerequisites)?;
+            if let Some(completed) = completed {
+                workspace.set_task_completion(id, completed)?;
+            }
+            Ok(())
+        })
     })
     .await
 }
@@ -109,9 +118,10 @@ pub async fn delete_recurrence(state: State<'_, AppState>, id: usize) -> Workspa
 pub async fn create_study_plan(
     state: State<'_, AppState>,
     plan: StudyPlan,
+    project_id: Option<ProjectId>,
 ) -> WorkspaceResult<StudyPlanId> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.create_study_plan(plan))
+        store.edit(|workspace| workspace.create_project_study_plan(plan, project_id))
     })
     .await
 }
@@ -128,9 +138,16 @@ pub async fn delete_study_plan(state: State<'_, AppState>, id: StudyPlanId) -> W
 pub async fn update_settings(
     state: State<'_, AppState>,
     settings: WorkspaceSettings,
+    now_minute: Option<Minute>,
 ) -> WorkspaceResult<()> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.update_settings(settings))
+        store.edit(|workspace| {
+            workspace.update_settings(settings)?;
+            if let Some(now_minute) = now_minute {
+                workspace.advance_clock(now_minute)?;
+            }
+            Ok(())
+        })
     })
     .await
 }
@@ -139,9 +156,18 @@ pub async fn update_settings(
 pub async fn add_calendar_block(
     state: State<'_, AppState>,
     window: TimeWindow,
+    title: String,
+    kind: String,
 ) -> WorkspaceResult<()> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.add_calendar_block(window))
+        store.edit(|workspace| {
+            workspace.add_calendar_block(window)?;
+            workspace.label_calendar_block(CalendarLabel {
+                window,
+                title,
+                kind,
+            })
+        })
     })
     .await
 }
@@ -169,9 +195,16 @@ pub async fn run_auto_schedule(state: State<'_, AppState>) -> WorkspaceResult<Sc
 pub async fn record_execution(
     state: State<'_, AppState>,
     intervals: Vec<ExecutedInterval>,
+    overrun: Option<(TaskId, Minute)>,
 ) -> WorkspaceResult<()> {
     access(state, move |store| {
-        store.edit(|workspace| workspace.record_execution(intervals))
+        store.edit(|workspace| {
+            workspace.record_execution(intervals)?;
+            if let Some((task_id, extra)) = overrun {
+                workspace.record_overrun(task_id, extra)?;
+            }
+            Ok(())
+        })
     })
     .await
 }
@@ -181,10 +214,17 @@ pub async fn dynamic_replan(
     state: State<'_, AppState>,
     now_minute: Minute,
     events: Vec<ScheduleEvent>,
+    meeting: Option<CalendarLabel>,
 ) -> WorkspaceResult<Schedule> {
     access(state, move |store| {
         store
-            .edit(|workspace| workspace.dynamic_replan(now_minute, events))?
+            .edit(|workspace| {
+                let result = workspace.dynamic_replan(now_minute, events)?;
+                if let Some(meeting) = meeting {
+                    workspace.label_calendar_block(meeting)?;
+                }
+                Ok(result)
+            })?
             .map_err(WorkspaceError::from)
     })
     .await
@@ -193,20 +233,18 @@ pub async fn dynamic_replan(
 #[tauri::command]
 pub async fn get_gap_dispatch(
     state: State<'_, AppState>,
-    now_minute: Minute,
-    until_minute: Minute,
-) -> WorkspaceResult<Option<TaskId>> {
-    access(state, move |store| {
-        Ok(store.workspace().get_gap_dispatch(now_minute, until_minute))
-    })
-    .await
+) -> WorkspaceResult<Option<GapSuggestion>> {
+    access(state, |store| Ok(store.workspace().gap_suggestion())).await
 }
 
 #[tauri::command]
-pub async fn load_sample_workspace(state: State<'_, AppState>) -> WorkspaceResult<WorkspaceState> {
+pub async fn load_sample_workspace(
+    state: State<'_, AppState>,
+    settings: Option<WorkspaceSettings>,
+) -> WorkspaceResult<WorkspaceState> {
     access(state, |store| {
         store.edit(|workspace| {
-            workspace.load_sample_workspace()?;
+            workspace.load_sample_with_settings(settings)?;
             Ok(workspace.state())
         })
     })

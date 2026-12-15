@@ -2,7 +2,27 @@
 
 Ordo is an AGPL-3.0-only scheduling engine for a single person's calendar. It plans projects, recurring activities, and study sessions around deadlines, dependencies, and fixed commitments, then repairs the plan as conditions change.
 
-## Quick start
+## Desktop application
+
+The Tauri 2 desktop app runs the Rust scheduler locally and stores its workspace
+in the app-local data directory. Its interface uses Svelte 5, TypeScript, and
+Tailwind CSS. The browser preview uses a separate localStorage mock, not the
+Rust scheduler or the desktop workspace.
+
+Install Rust 1.100+, Node.js and pnpm, the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/),
+and the HiGHS native build tools listed in the [backend README](app/src-tauri/README.md).
+Install the Tauri 2 CLI with `cargo install tauri-cli --version '^2' --locked`.
+Then, from `app/`:
+
+```sh
+pnpm install
+cargo tauri dev                     # Starts Vite and opens the native window
+pnpm dev --port 5173               # Browser-only preview
+pnpm build && pnpm test:a11y       # Playwright and axe-core checks
+cargo tauri build                  # Builds the frontend and packages the desktop app
+```
+
+## Library quick start
 
 ```rust
 use ordo::{EngineConfig, OrdoEngine, scenarios::tight_zero_slack_bottleneck};

@@ -28,9 +28,8 @@ cargo test
 Without the desktop system libraries, run
 `cargo clippy --no-default-features --all-targets -- -D warnings` and
 `cargo test --no-default-features`. These still need the HiGHS build tools.
-For desktop development the config expects an independently running frontend
-at `http://localhost:5173`. The release build embeds `app/dist`, which contains
-a placeholder until a real frontend is built there.
+From `app/`, `cargo tauri dev` starts the frontend at `http://localhost:5173`.
+`cargo tauri build` builds the frontend and embeds the generated `app/dist`.
 
 ## Workspace conventions
 
@@ -43,7 +42,7 @@ a placeholder until a real frontend is built there.
   replacement list of incoming prerequisites. Generated schedule IDs can be
   resolved through `generated_tasks` in the workspace state.
 - Data fields and engine enum variants use snake_case. Tauri command arguments
-  follow its camelCase default (`nowMinute`, `untilMinute`).
+follow its camelCase default (for example, `nowMinute` and `projectId`).
 - A `dynamic_replan` batch accepts engine events and uses the previous
   schedule as its stability baseline. `new_task` events use the workspace's
   `next_id` (consecutive IDs for multiple additions); use the recurrence

@@ -137,6 +137,33 @@ pub struct EngineCheckpoint {
     work_history: Vec<Work>,
 }
 
+#[cfg(feature = "serde")]
+impl EngineCheckpoint {
+    pub fn effective_effort(&self, task: &Task) -> Minute {
+        task.progress_done.max(0).saturating_add(
+            self.observed
+                .get(&task.id)
+                .map_or(0, |entry| entry.effort.floor() as Minute),
+        )
+    }
+
+    pub fn task_completed(&self, id: TaskId) -> bool {
+        self.observed
+            .get(&id)
+            .is_some_and(|entry| entry.completed.is_some())
+    }
+
+    /// Manually mark or reopen a task without adding elapsed work to history.
+    pub fn set_task_completion(&mut self, id: TaskId, completed: bool) {
+        let entry = self.observed.entry(id).or_default();
+        if completed {
+            entry.completed.get_or_insert(self.now_minute);
+        } else {
+            *entry = Observation::default();
+        }
+    }
+}
+
 impl OrdoEngine {
     pub fn new(problem: Problem, config: EngineConfig) -> Self {
         Self {
@@ -804,6 +831,16 @@ impl OrdoEngine {
     /// Suggest work that fits in the idle gap beginning at `now`. Booked
     /// intervals and the recovery time before the next booking are protected.
     pub fn suggest_gap_dispatch(&self, now: Minute, until: Minute) -> Option<TaskId> {
+        self.suggest_gap_dispatch_with_duration(now, until)
+            .map(|(id, _)| id)
+    }
+
+    /// Suggest a task and the number of wall-clock minutes safely available for it.
+    pub fn suggest_gap_dispatch_with_duration(
+        &self,
+        now: Minute,
+        until: Minute,
+    ) -> Option<(TaskId, Minute)> {
         if now < self.last_observed || now >= until {
             return None;
         }
@@ -842,7 +879,6 @@ impl OrdoEngine {
             }
         }
         self.gap_candidate(now, end, rest, true, false)
-            .map(|(id, _)| id)
     }
 
     pub(crate) fn dependency_release(&self, id: TaskId, replay: bool) -> Option<Minute> {
