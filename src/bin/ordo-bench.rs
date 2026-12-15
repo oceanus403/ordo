@@ -10,7 +10,7 @@ use ordo::reschedule::ReschedulePolicy;
 use ordo::scenarios::holistic::{
     ClosedLoopMode, ClosedLoopSummary, audit_holistic_schedule, holistic_disrupted_irregular_week,
     holistic_night_owl_week, holistic_overloaded_week, holistic_professional_week,
-    simulate_closed_loop_holistic,
+    simulate_closed_loop_holistic, simulate_dependency_closed_loop_holistic,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -896,23 +896,38 @@ fn run_holistic() -> Result<(), String> {
 }
 
 fn run_closed_loop() -> Result<(), String> {
-    const SEEDS: [u64; 4] = [136431, 408917, 792271, 936097];
-    println!("### Four-seed, 14-day closed-loop Pareto trade-offs\n");
+    println!("### Four-seed, 14-day closed-loop hindsight comparison\n");
+    closed_loop_cohort(
+        [136431, 408917, 792271, 936097],
+        simulate_closed_loop_holistic,
+    )?;
+    println!("\n### Held-out dependency workload with fixed commitments\n");
+    closed_loop_cohort(
+        [274619, 519823, 684757, 893053],
+        simulate_dependency_closed_loop_holistic,
+    )
+}
+
+fn closed_loop_cohort(
+    seeds: [u64; 4],
+    simulate: fn(u64, ClosedLoopMode) -> ClosedLoopSummary,
+) -> Result<(), String> {
     println!(
-        "Paired seeds: {SEEDS:?}. Counts and tardiness are pooled; productivity, sleep debt, and discretionary time are means across seeds. Circadian shift and continuous work are maxima across seeds.\n"
+        "Paired seeds: {seeds:?}. Counts and tardiness are pooled; productivity, sleep debt, and discretionary time are means across seeds. Circadian shift and continuous work are maxima across seeds.\n"
     );
     println!(
-        "| Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) |"
+        "| Policy | On time / due | Weighted tardiness | Completed | Mean realized productivity | Mean peak / final sleep debt (min) | Max circadian shift (min) | Mean discretionary (min/day) | Essential violations | Max continuous work (min) | Placement misses | Execution misses | Dependency violations | Admission retries |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for mode in [
         ClosedLoopMode::OpenLoopDeadlineFirst,
         ClosedLoopMode::ClosedLoopBalanced,
         ClosedLoopMode::ClosedLoopRecoveryFirst,
+        ClosedLoopMode::Hindsight,
     ] {
-        let outcomes: Vec<_> = SEEDS
+        let outcomes: Vec<_> = seeds
             .into_par_iter()
-            .map(|seed| (seed, simulate_closed_loop_holistic(seed, mode)))
+            .map(|seed| (seed, simulate(seed, mode)))
             .collect();
         let mut totals = ClosedLoopSummary::default();
         for (seed, report) in outcomes {
@@ -923,6 +938,10 @@ fn run_closed_loop() -> Result<(), String> {
                 ));
             }
             totals.on_time += report.on_time;
+            totals.placement_misses += report.placement_misses;
+            totals.execution_misses += report.execution_misses;
+            totals.dependency_violations += report.dependency_violations;
+            totals.admission_retries += report.admission_retries;
             totals.due_tasks += report.due_tasks;
             totals.weighted_tardiness += report.weighted_tardiness;
             totals.completed_tasks += report.completed_tasks;
@@ -938,9 +957,9 @@ fn run_closed_loop() -> Result<(), String> {
                 .max_continuous_work_min
                 .max(report.max_continuous_work_min);
         }
-        let n = SEEDS.len() as f64;
+        let n = seeds.len() as f64;
         println!(
-            "| {mode:?} | {}/{} | {:.0} | {} | {:.2}% | {:.0} / {:.0} | {:.2} | {:.2} | {} | {} |",
+            "| {mode:?} | {}/{} | {:.0} | {} | {:.2}% | {:.0} / {:.0} | {:.2} | {:.2} | {} | {} | {} | {} | {} | {} |",
             totals.on_time,
             totals.due_tasks,
             totals.weighted_tardiness,
@@ -952,6 +971,10 @@ fn run_closed_loop() -> Result<(), String> {
             totals.mean_daily_discretionary_min / n,
             totals.essential_violations,
             totals.max_continuous_work_min,
+            totals.placement_misses,
+            totals.execution_misses,
+            totals.dependency_violations,
+            totals.admission_retries,
         );
     }
     Ok(())

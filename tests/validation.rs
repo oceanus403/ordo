@@ -12,7 +12,7 @@ use ordo::reschedule::{BiasTracker, ReschedulePolicy};
 use ordo::scenarios::holistic::{
     ClosedLoopMode, audit_holistic_schedule, holistic_disrupted_irregular_week,
     holistic_night_owl_week, holistic_overloaded_week, holistic_professional_week,
-    simulate_closed_loop_holistic,
+    simulate_closed_loop_holistic, simulate_dependency_closed_loop_holistic,
 };
 use ordo::scenarios::inspection::inspect;
 use ordo::scenarios::simulation::{
@@ -58,6 +58,32 @@ fn closed_loop_protects_essential_needs_and_improves_sleep_debt_and_productivity
         assert!(
             closed.mean_task_productivity > open.mean_task_productivity,
             "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn hindsight_and_online_work_preserve_realized_project_lags_and_essential_needs() {
+    let seed = 274619;
+    for mode in [
+        ClosedLoopMode::ClosedLoopBalanced,
+        ClosedLoopMode::Hindsight,
+    ] {
+        let report = simulate_dependency_closed_loop_holistic(seed, mode);
+        assert_eq!(report.planning_failures, 0, "{mode:?}: {report:?}");
+        assert_eq!(report.essential_violations, 0, "{mode:?}: {report:?}");
+        assert_eq!(report.dependency_violations, 0, "{mode:?}: {report:?}");
+        assert!(
+            (1..=120).contains(&report.max_continuous_work_min),
+            "{mode:?}: {report:?}"
+        );
+        assert!(
+            report.completed_tasks > report.due_tasks / 2,
+            "{mode:?}: {report:?}"
+        );
+        assert_eq!(
+            report.due_tasks - report.on_time,
+            report.placement_misses + report.execution_misses
         );
     }
 }

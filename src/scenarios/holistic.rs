@@ -10,7 +10,10 @@ use crate::physiology::evaluate_physiology;
 use std::collections::BTreeMap;
 
 mod closed_loop;
-pub use closed_loop::{ClosedLoopMode, ClosedLoopSummary, simulate_closed_loop_holistic};
+pub use closed_loop::{
+    ClosedLoopMode, ClosedLoopSummary, simulate_closed_loop_holistic,
+    simulate_dependency_closed_loop_holistic,
+};
 
 const WEEK: Minute = 7 * DAY;
 

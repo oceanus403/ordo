@@ -6,6 +6,7 @@ use crate::objective::{ObjectiveVector, ObjectiveWeights};
 use crate::propagate::Conflict;
 use crate::solver::{SolveStats, SolverConfig, conflict, right_shift, solve_with_warm_start};
 use crate::uncertainty::{ProactiveConfig, analytical_deadline_risk, span};
+use statrs::distribution::{Beta, ContinuousCDF};
 
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // Keep the public NewTask constructor by value.
@@ -177,6 +178,43 @@ pub(crate) fn reserve_wall_minutes(effort: DurationDist, rate: f64) -> DurationD
             likely: wall(likely),
             pessimistic: wall(pessimistic),
         },
+    }
+}
+
+/// Fit the remaining PERT mean to the beta tail conditioned on a rounded effort above `done`.
+pub(crate) fn unfinished_pert_effort(total: DurationDist, done: Minute) -> DurationDist {
+    let DurationDist::Pert {
+        optimistic,
+        likely,
+        pessimistic,
+    } = total
+    else {
+        return unfinished_duration(total, done);
+    };
+    if done < optimistic || done >= pessimistic || !(optimistic <= likely && likely <= pessimistic)
+    {
+        return unfinished_duration(total, done);
+    }
+    let width = span(optimistic, pessimistic) as f64;
+    let done_in_support = span(optimistic, done) as f64;
+    let cutoff = (done_in_support + 0.5) / width;
+    let a = 1.0 + 4.0 * span(optimistic, likely) as f64 / width;
+    let b = 6.0 - a;
+    let tail = Beta::new(a, b).expect("ordered PERT support").sf(cutoff);
+    if tail <= f64::EPSILON {
+        return unfinished_duration(total, done);
+    }
+    let first_moment = a / (a + b)
+        * Beta::new(a + 1.0, b)
+            .expect("ordered PERT support")
+            .sf(cutoff);
+    let high = pessimistic.saturating_sub(done);
+    let mean = (width * first_moment / tail - done_in_support).clamp(1.0, high as f64);
+    let mode = ((6.0 * mean - 1.0 - high as f64) * 0.25).round() as Minute;
+    DurationDist::Pert {
+        optimistic: 1,
+        likely: mode.clamp(1, high),
+        pessimistic: high,
     }
 }
 
@@ -841,6 +879,27 @@ mod tests {
         assert_eq!(
             unfinished_duration(DurationDist::Deterministic(10), 4),
             DurationDist::Deterministic(6)
+        );
+    }
+
+    #[test]
+    fn pert_continuation_updates_the_mean_inside_the_tail() {
+        let total = DurationDist::Pert {
+            optimistic: 60,
+            likely: 90,
+            pessimistic: 120,
+        };
+        assert_eq!(
+            unfinished_pert_effort(total, 40),
+            unfinished_duration(total, 40)
+        );
+        let remaining = unfinished_pert_effort(total, 90);
+        assert_eq!(remaining.expected_minutes(), 10);
+        assert!(remaining.expected_minutes() > unfinished_duration(total, 90).expected_minutes());
+        assert_eq!(unfinished_pert_effort(total, 119).expected_minutes(), 1);
+        assert_eq!(
+            unfinished_pert_effort(total, 120),
+            unfinished_duration(total, 120)
         );
     }
 

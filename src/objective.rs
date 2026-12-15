@@ -15,6 +15,8 @@ const DAY: Minute = 1440;
 pub struct ObjectiveWeights {
     /// Prefer a complete on-time work plan over a feasible plan with nominal misses.
     pub protect_work_deadlines: bool,
+    /// In an overloaded holistic horizon, minimize the number of missed work deadlines.
+    pub maximize_work_deadlines: bool,
     pub weighted_tardiness: f64,
     pub risk_cvar: f64,
     pub context_switch: f64,
@@ -34,6 +36,7 @@ impl Default for ObjectiveWeights {
         // a nominal focus session, workday, or calendar day.
         Self {
             protect_work_deadlines: false,
+            maximize_work_deadlines: false,
             weighted_tardiness: 1.0,
             risk_cvar: 1.0,
             context_switch: 75.0 / 480.0,
@@ -118,6 +121,7 @@ impl ObjectiveWeights {
         let days = (span(problem.horizon_start, problem.horizon_end) as f64 / DAY as f64).max(1.0);
         Self {
             protect_work_deadlines: problem.holistic.is_some(),
+            maximize_work_deadlines: false,
             weighted_tardiness: if due_work > 0.0 {
                 (1.0 + pressures / due_work) * due_share / deadline_mass.max(1.0)
             } else {
@@ -182,6 +186,7 @@ pub struct ObjectiveVector {
     pub hard_violations: f64,
     /// A holistic work deadline in this horizon is missed or deferred.
     pub missed_work_deadline: bool,
+    pub missed_work_deadlines: usize,
     pub weighted_tardiness: f64,
     /// Deadline-weighted expected positive tardiness from the analytical model.
     pub risk_cvar: f64,
@@ -226,6 +231,10 @@ impl ObjectiveVector {
             })
             .sum();
         let score = compress(soft).min(f64::from_bits(1.0_f64.to_bits() - 1));
+        if weights.maximize_work_deadlines {
+            return compress(self.missed_work_deadlines as f64 + 0.5 * score)
+                .min(f64::from_bits(1.0_f64.to_bits() - 1));
+        }
         if weights.prioritizes_work_deadlines() {
             return (0.5 * score + if self.missed_work_deadline { 0.5 } else { 0.0 })
                 .min(f64::from_bits(1.0_f64.to_bits() - 1));
@@ -265,8 +274,13 @@ impl ObjectiveVector {
             self.fragmentation_cost,
             self.workload_balance_cost,
             self.physiological_cost + self.productivity_loss,
-            f64::from(self.missed_work_deadline),
+            self.missed_work_deadlines as f64,
         ]
+    }
+
+    pub(crate) fn record_work_deadline(&mut self, missed: bool) {
+        self.missed_work_deadline |= missed;
+        self.missed_work_deadlines += usize::from(missed);
     }
 }
 
@@ -330,7 +344,7 @@ pub fn evaluate(
         let needed = i128::from(task.remaining_duration());
         let actual: i128 = chunks.iter().map(|c| span(c.start, c.end)).sum();
         if chunks.is_empty() && problem.deferrable(task) {
-            result.missed_work_deadline |= misses_work_deadline(problem, task, None);
+            result.record_work_deadline(misses_work_deadline(problem, task, None));
             if task.kind != ActivityKind::Discretionary {
                 let due = task.deadline.filter(|d| d.kind == DeadlineKind::Soft);
                 let late = due.map_or(0, |d| span(d.time, problem.horizon_end).max(0));
@@ -371,7 +385,7 @@ pub fn evaluate(
         result.fragmentation_cost += fragmentation(problem.execution_profile, task, chunks);
         let start = first.start;
         let end = chunks.iter().map(|c| c.end).max().expect("nonempty task");
-        result.missed_work_deadline |= misses_work_deadline(problem, task, Some(end));
+        result.record_work_deadline(misses_work_deadline(problem, task, Some(end)));
         times[i] = Some((start, end));
         last_end = last_end.max(end);
         result.hard_violations +=
@@ -1338,10 +1352,24 @@ mod tests {
         assert!(late.is_feasible() && late.missed_work_deadline);
         assert!(deferred.is_feasible() && deferred.missed_work_deadline);
         assert!(on_time.is_feasible() && !on_time.missed_work_deadline);
+        assert_eq!(late.missed_work_deadlines, 1);
+        assert_eq!(deferred.missed_work_deadlines, 1);
+        assert_eq!(on_time.missed_work_deadlines, 0);
         on_time.physiological_cost = f64::MAX;
         assert!(on_time.scalarize(&weights) < late.scalarize(&weights));
         on_time.hard_violations = 1.0;
         assert!(late.scalarize(&weights) < on_time.scalarize(&weights));
+
+        let mut two_misses = late;
+        two_misses.record_work_deadline(true);
+        let count_policy = ObjectiveWeights {
+            maximize_work_deadlines: true,
+            ..weights
+        };
+        let mut expensive = late;
+        expensive.physiological_cost = f64::MAX;
+        assert!(expensive.scalarize(&count_policy) < two_misses.scalarize(&count_policy));
+        assert!(two_misses.scalarize(&count_policy) < on_time.scalarize(&count_policy));
 
         p.tasks[0].deadline.as_mut().unwrap().time = p.horizon_end + 1;
         assert!(!evaluate(&p, &Schedule::default(), None).missed_work_deadline);

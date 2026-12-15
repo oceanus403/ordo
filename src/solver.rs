@@ -87,6 +87,7 @@ enum Rule<'a> {
     Atcs,
     Greedy,
     Regret,
+    Salvage,
     Critical,
     Split,
     Permutation(&'a [usize]),
@@ -985,6 +986,29 @@ impl<'a> Engine<'a> {
         let due = t.deadline.map_or(b.lf, |d| d.time);
         match rule {
             Rule::Edf => [due as f64, b.lf as f64, -t.priority],
+            Rule::Salvage => {
+                let d = t.remaining_duration();
+                let earliest = self.limits(i, layout, None).map_or(b.es, |b| b.es);
+                let finish = match t.split {
+                    _ if d == 0 => Some(earliest),
+                    SplitPolicy::NonPreemptible => free
+                        .earliest_fit(earliest, d)
+                        .map(|start| start.saturating_add(d)),
+                    SplitPolicy::Preemptible {
+                        min_chunk,
+                        max_chunk,
+                        ..
+                    } => free
+                        .earliest_preemptible_finish(earliest, d, min_chunk, max_chunk)
+                        .and_then(|chunks| chunks.last().map(|chunk| chunk.end)),
+                };
+                let slack = finish.map_or(f64::NEG_INFINITY, |finish| span(finish, due) as f64);
+                [
+                    f64::from(slack < 0.0),
+                    if slack >= 0.0 { slack } else { due as f64 },
+                    d as f64 / (weight(t.priority) + deadline_weight(t)).max(1.0),
+                ]
+            }
             Rule::Msf => [
                 b.slack() as f64,
                 f64::from(!self.critical.contains(&t.id)),
@@ -1091,7 +1115,18 @@ impl<'a> Engine<'a> {
                         .map(|p| (self.cost(i, layout, &p, weights, context), p))
                         .collect();
                     scored.sort_by(|(a, p), (b, q)| {
-                        a.total_cmp(b).then_with(|| p.start().cmp(&q.start()))
+                        let missed = |p: &ScheduledTask| {
+                            weights.maximize_work_deadlines
+                                && misses_work_deadline(
+                                    self.problem,
+                                    &self.problem.tasks[i],
+                                    p.end(),
+                                )
+                        };
+                        missed(p)
+                            .cmp(&missed(q))
+                            .then_with(|| a.total_cmp(b))
+                            .then_with(|| p.start().cmp(&q.start()))
                     });
                     if matches!(rule, Rule::Regret) && !scored.is_empty() {
                         let regret = scored
@@ -1106,6 +1141,13 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     opts = scored.into_iter().map(|(_, p)| p).collect();
+                } else if weights.maximize_work_deadlines
+                    && self.problem.tasks[i]
+                        .deadline
+                        .is_some_and(|d| d.kind == DeadlineKind::Soft)
+                    && crate::workload::consumes_work(&self.problem.tasks[i])
+                {
+                    opts.sort_unstable_by_key(|p| (p.end(), p.start()));
                 } else {
                     opts.sort_unstable_by_key(|p| (p.start(), p.end()));
                 }
@@ -1427,8 +1469,11 @@ impl ExactSearch<'_, '_> {
             };
             let tardiness = tardy(task, optimistic_end);
             bound.weighted_tardiness += tardiness;
-            bound.missed_work_deadline |=
-                misses_work_deadline(self.engine.problem, task, Some(optimistic_end));
+            bound.record_work_deadline(misses_work_deadline(
+                self.engine.problem,
+                task,
+                Some(optimistic_end),
+            ));
             if let Some(deadline) = task.deadline {
                 // Expected positive tardiness is at least positive planned tardiness.
                 bound.risk_cvar +=
@@ -2028,7 +2073,11 @@ pub(crate) fn solve_with_warm_start(
             best = candidate;
         }
     }
-    let portfolio: Vec<_> = [Rule::Edf, Rule::Msf, Rule::Wspt, Rule::Atcs, Rule::Regret]
+    let mut rules = vec![Rule::Edf, Rule::Msf, Rule::Wspt, Rule::Atcs, Rule::Regret];
+    if primary.maximize_work_deadlines {
+        rules.push(Rule::Salvage);
+    }
+    let portfolio: Vec<_> = rules
         .into_par_iter()
         .map(|rule| {
             let mut layout = anchors.clone();
@@ -2206,7 +2255,16 @@ impl AlnsSearch<'_> {
             engine.insert(
                 &mut layout,
                 &removed,
-                [Rule::Greedy, Rule::Regret, Rule::Critical, Rule::Split][r],
+                [
+                    Rule::Greedy,
+                    Rule::Regret,
+                    if weights.maximize_work_deadlines {
+                        Rule::Salvage
+                    } else {
+                        Rule::Critical
+                    },
+                    Rule::Split,
+                ][r],
                 &weights,
                 budget,
             );

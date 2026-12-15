@@ -1,18 +1,19 @@
 //! HiGHS scheduling with one contiguous placement per movable task.
 
 use crate::model::{
-    DeadlineKind, DepKind, Minute, Problem, Schedule, ScheduledChunk, ScheduledTask, SplitPolicy,
-    TaskId, TimeWindow,
+    DeadlineKind, DepKind, DurationDist, Minute, Problem, ProtectionTier, Schedule, ScheduledChunk,
+    ScheduledTask, SplitPolicy, TaskId, TimeWindow,
 };
-use crate::objective::{ObjectiveVector, ObjectiveWeights, evaluate};
+use crate::objective::{ObjectiveVector, ObjectiveWeights, daily_capacity, each_day, evaluate};
 use crate::propagate::{Conflict, propagate};
 use crate::solver::conflict;
 use crate::uncertainty::{deadline_weight, span};
+use crate::workload::{consumes_work, exempt};
 use good_lp::{
-    Constraint, Expression, ResolutionError, Solution, SolutionStatus, SolverModel, Variable,
-    constraint, highs, variable, variables,
+    Constraint, Expression, ProblemVariables, ResolutionError, Solution, SolutionStatus,
+    SolverModel, Variable, constraint, highs, variable, variables,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -53,7 +54,8 @@ pub struct MilpResult {
 /// Optimality applies to this deterministic linear objective, not to the full
 /// reported objective vector. Movable preemptible tasks are supported only when
 /// their chunk policy forces contiguous work. Locked placements in the baseline
-/// can contain multiple chunks. Invalid inputs and solver errors return a conflict.
+/// can contain multiple chunks. Daily quotas count movable work, including the
+/// portions of tasks that span midnight. Errors return a conflict.
 pub fn solve_milp(problem: &Problem, config: &MilpConfig) -> Result<MilpResult, Conflict> {
     solve_model(problem, config, None)
 }
@@ -77,8 +79,90 @@ pub fn solve_milp_window(
 struct Placement {
     start: Variable,
     lower: f64,
+    finish: Expression,
+    finish_upper: f64,
+    positive_duration: bool,
+    empty: Option<Variable>,
+}
+
+fn day_end(day: Minute) -> Minute {
+    day.saturating_add(1).saturating_mul(1440)
+}
+
+struct Slot {
+    window: usize,
+    start: TimeWindow,
+    finish: TimeWindow,
+    days: Option<(Minute, Minute)>,
+}
+
+fn slots(
+    windows: &[TimeWindow],
+    start: TimeWindow,
+    latest_finish: Minute,
+    minimum: Minute,
+    maximum: Minute,
+    daily_work: bool,
+) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    for (window, w) in windows.iter().enumerate() {
+        let left = w.start.max(start.start);
+        let right = w.end.min(latest_finish);
+        if span(left, right) < i128::from(minimum) {
+            continue;
+        }
+        let mut pieces = Vec::new();
+        if daily_work {
+            each_day(left, right, |day, lo, hi| pieces.push((day, lo, hi)));
+        } else {
+            pieces.push((0, left, right));
+        }
+        for (i, &(first, lo, start_end)) in pieces.iter().enumerate() {
+            let start_end = start_end.min(start.end);
+            if lo > start_end {
+                break;
+            }
+            for &(last, finish_start, hi) in &pieces[i..] {
+                if span(start_end, finish_start) > i128::from(maximum) {
+                    break;
+                }
+                if span(lo, hi) >= i128::from(minimum) {
+                    slots.push(Slot {
+                        window,
+                        start: TimeWindow {
+                            start: lo,
+                            end: start_end,
+                        },
+                        finish: TimeWindow {
+                            start: finish_start,
+                            end: hi,
+                        },
+                        days: daily_work.then_some((first, last)),
+                    });
+                }
+            }
+        }
+    }
+    slots
+}
+
+fn selected_minutes(
+    vars: &mut ProblemVariables,
+    rows: &mut Vec<Constraint>,
+    selected: Variable,
+    minutes: Expression,
+    lower: f64,
     upper: f64,
-    duration: f64,
+) -> Expression {
+    let load = vars.add(variable().min(0).max(upper.max(0.0)));
+    rows.push(constraint!(load <= upper.max(0.0) * selected));
+    rows.push(constraint!(
+        load <= minutes.clone() - lower.min(0.0) * (1 - selected)
+    ));
+    rows.push(constraint!(
+        load >= minutes - upper.max(0.0) * (1 - selected)
+    ));
+    Expression::from(load)
 }
 
 fn weight(value: f64) -> f64 {
@@ -94,12 +178,6 @@ fn solve_model(
     config: &MilpConfig,
     window: Option<(&Schedule, &HashSet<TaskId>)>,
 ) -> Result<MilpResult, Conflict> {
-    if let Some(task) = problem.tasks.iter().find(|t| t.duration_bounds.is_some()) {
-        return Err(conflict(
-            "MILP does not optimize elastic durations",
-            vec![task.id],
-        ));
-    }
     let clock = Instant::now();
     let result = |status, schedule: Option<Schedule>| MilpResult {
         status,
@@ -131,6 +209,9 @@ fn solve_model(
     let mut pinned = Vec::with_capacity(problem.tasks.len());
     let mut occupied = Vec::new();
     for task in &mut bounded.tasks {
+        if !task.valid_duration_bounds() {
+            return Err(conflict("invalid activity duration bounds", vec![task.id]));
+        }
         let pin = if let Some((incumbent, free)) = window
             && (!free.contains(&task.id) || task.locked)
         {
@@ -170,6 +251,9 @@ fn solve_model(
                 return infeasible();
             }
             task.fixed_start = Some(start);
+            task.duration = DurationDist::Deterministic(pin.total_duration());
+            task.duration_bounds = None;
+            task.progress_done = 0;
             occupied.extend(
                 pin.chunks
                     .iter()
@@ -184,6 +268,15 @@ fn solve_model(
                 "locked task requires a fixed start or MILP baseline placement",
                 vec![task.id],
             ));
+        } else if task.duration_bounds.is_some() && task.split != SplitPolicy::NonPreemptible {
+            return Err(conflict(
+                "MILP elastic durations require a movable non-preemptible task or a pinned placement",
+                vec![task.id],
+            ));
+        } else if task.fixed_start.is_some() && task.duration_bounds.is_some() {
+            task.duration = DurationDist::Deterministic(task.remaining_duration());
+            task.duration_bounds = None;
+            task.progress_done = 0;
         } else if let SplitPolicy::Preemptible {
             min_chunk,
             max_chunk,
@@ -227,7 +320,7 @@ fn solve_model(
     let mut work: i128 = bounded
         .tasks
         .iter()
-        .map(|t| i128::from(t.remaining_duration()))
+        .map(|t| i128::from(t.remaining_bounds().0))
         .sum();
     let mut earliest_finish = problem.horizon_start;
     if work > 0 {
@@ -255,15 +348,69 @@ fn solve_model(
     );
     let windows = free_calendar.availability();
     let mut loads = vec![Expression::from(0.0); windows.len()];
+    let ratio = problem.execution_profile.hard_constraints.daily_ratio();
+    let mut daily_loads = BTreeMap::<Minute, Expression>::new();
     objective += weight(config.weights.makespan) * makespan;
-    for ((task, bounds), pin) in bounded.tasks.iter().zip(propagation.bounds).zip(&pinned) {
-        let duration = task.remaining_duration();
-        let (lower, upper) = (relative(bounds.es), relative(bounds.ls));
-        let start = vars.add(variable().min(lower).max(upper));
-        let elapsed = pin.map_or(duration as f64, |p| {
-            span(p.start().unwrap(), p.end().unwrap()) as f64
+    for (((task, original), bounds), pin) in bounded
+        .tasks
+        .iter()
+        .zip(&problem.tasks)
+        .zip(propagation.bounds)
+        .zip(&pinned)
+    {
+        let daily_work = ratio.is_some() && consumes_work(original) && !exempt(original);
+        if daily_work && let Some(pin) = pin {
+            for chunk in &pin.chunks {
+                each_day(chunk.start, chunk.end, |day, start, end| {
+                    *daily_loads.entry(day).or_default() += span(start, end) as f64;
+                });
+            }
+        }
+        let (mut minimum, maximum) = task.remaining_bounds();
+        let maximum = maximum.min(horizon as Minute);
+        if minimum > maximum {
+            return infeasible();
+        }
+        let elastic = minimum != maximum;
+        if problem.holistic.is_some() && task.protection == ProtectionTier::Essential {
+            minimum = minimum.max(1);
+            if minimum > maximum {
+                return infeasible();
+            }
+        }
+        let (lower, upper) = (relative(bounds.es.max(task.release)), relative(bounds.ls));
+        let (finish_lower, finish_upper) = (relative(bounds.ef), relative(bounds.lf));
+        if lower > upper {
+            return infeasible();
+        }
+        let empty = (elastic && minimum == 0).then(|| vars.add(variable().binary()));
+        let start_var = variable().min(lower).max(upper);
+        let start = vars.add(if elastic || daily_work {
+            start_var.integer()
+        } else {
+            start_var
         });
-        let finish = start + elapsed;
+        let duration = if let Some(pin) = pin {
+            Expression::from(span(pin.start().unwrap(), pin.end().unwrap()) as f64)
+        } else if elastic {
+            let length = vars.add(variable().min(minimum as f64).max(maximum as f64));
+            // The LP duration stays continuous, but minute-grid endpoints keep
+            // both the decoded duration and the MILP's optimality claim exact.
+            let end = vars.add(variable().integer().min(finish_lower).max(finish_upper));
+            rows.push(constraint!(end == start + length));
+            Expression::from(length)
+        } else {
+            Expression::from(minimum as f64)
+        };
+        if let Some(empty) = empty {
+            rows.push(constraint!(
+                duration.clone() <= maximum as f64 * (1 - empty)
+            ));
+            rows.push(constraint!(duration.clone() >= 1 - empty));
+        }
+        let finish = start + duration.clone();
+        rows.push(constraint!(finish.clone() >= finish_lower));
+        rows.push(constraint!(finish.clone() <= finish_upper));
         rows.push(constraint!(makespan >= finish.clone()));
         if let Some(due) = task.deadline
             && due.kind == DeadlineKind::Soft
@@ -293,58 +440,127 @@ fn solve_model(
                 objective += coefficient * deviation;
             }
         }
-        if pin.is_none() && duration > 0 {
-            let slots: Vec<_> = windows
-                .iter()
-                .enumerate()
-                .filter_map(|(k, w)| {
-                    let earliest = w.start.max(bounds.es);
-                    let latest = w.end.checked_sub(duration)?.min(bounds.ls);
-                    (earliest <= latest).then_some((relative(earliest), relative(latest), k))
-                })
-                .collect();
-            match slots.as_slice() {
-                [] => return infeasible(),
-                [(lo, hi, k)] => {
-                    rows.push(constraint!(start >= *lo));
-                    rows.push(constraint!(start <= *hi));
-                    loads[*k] += duration as f64;
-                }
-                _ => {
-                    let mut selection = Expression::from(0.0);
-                    for (lo, hi, k) in slots {
-                        let select = vars.add(variable().binary());
-                        selection += select;
-                        loads[k] += duration as f64 * select;
-                        rows.push(constraint!(start >= lo - (lo - lower) * (1 - select)));
-                        rows.push(constraint!(start <= hi + (upper - hi) * (1 - select)));
-                        if problem.holistic.is_none() && weight(config.weights.energy_loss) > 0.0 {
-                            let w = windows[k];
-                            let focus = problem
-                                .calendar
-                                .availability()
-                                .iter()
-                                .find(|original| original.start <= w.start && w.end <= original.end)
-                                .map_or(0.5, |original| {
-                                    problem.calendar.average_focus(original.start, original.end)
-                                });
-                            objective += weight(config.weights.energy_loss)
-                                * duration as f64
-                                * weight(task.cognitive_load).min(1.0)
-                                * (1.0 - focus)
-                                * select;
+        if pin.is_none() && maximum > 0 {
+            let alternatives = slots(
+                windows,
+                TimeWindow {
+                    start: bounds.es.max(task.release),
+                    end: bounds.ls,
+                },
+                bounds.lf,
+                minimum.max(1),
+                maximum,
+                daily_work,
+            );
+            if alternatives.is_empty() && empty.is_none() {
+                return infeasible();
+            }
+            let single = alternatives.len() == 1 && empty.is_none();
+            let mut selection = empty.map_or_else(Expression::default, Expression::from);
+            for slot in alternatives {
+                let k = slot.window;
+                let (lo, hi) = (relative(slot.start.start), relative(slot.start.end));
+                let (from, through) = (relative(slot.finish.start), relative(slot.finish.end));
+                let selected = (!single).then(|| vars.add(variable().binary()));
+                let load = if let Some(select) = selected {
+                    selection += select;
+                    rows.push(constraint!(start >= lo - (lo - lower) * (1 - select)));
+                    rows.push(constraint!(start <= hi + (upper - hi) * (1 - select)));
+                    rows.push(constraint!(
+                        finish.clone() >= from - (from - finish_lower).max(0.0) * (1 - select)
+                    ));
+                    rows.push(constraint!(
+                        finish.clone() <= through + (finish_upper - through) * (1 - select)
+                    ));
+                    if elastic {
+                        selected_minutes(
+                            &mut vars,
+                            &mut rows,
+                            select,
+                            duration.clone(),
+                            minimum as f64,
+                            maximum as f64,
+                        )
+                    } else {
+                        minimum as f64 * select
+                    }
+                } else {
+                    rows.push(constraint!(start >= lo));
+                    rows.push(constraint!(start <= hi));
+                    rows.push(constraint!(finish.clone() >= from));
+                    rows.push(constraint!(finish.clone() <= through));
+                    duration.clone()
+                };
+                loads[k] += load.clone();
+                if let Some((first, last)) = slot.days {
+                    if first == last {
+                        *daily_loads.entry(first).or_default() += load.clone();
+                    } else {
+                        let first_end = relative(day_end(first));
+                        let portions = [
+                            (
+                                first,
+                                first_end - start,
+                                first_end - upper,
+                                first_end - lower,
+                            ),
+                            (
+                                last,
+                                finish.clone() - from,
+                                finish_lower - from,
+                                finish_upper - from,
+                            ),
+                        ];
+                        for (day, minutes, low, high) in portions {
+                            let minutes = if let Some(select) = selected {
+                                selected_minutes(&mut vars, &mut rows, select, minutes, low, high)
+                            } else {
+                                minutes
+                            };
+                            *daily_loads.entry(day).or_default() += minutes;
+                        }
+                        for day in (first + 1)..last {
+                            let length = span(day_end(day - 1), day_end(day)) as f64;
+                            *daily_loads.entry(day).or_default() += length
+                                * selected.map_or_else(|| Expression::from(1.0), Expression::from);
                         }
                     }
-                    rows.push(constraint!(selection == 1));
                 }
+                if !single && problem.holistic.is_none() && weight(config.weights.energy_loss) > 0.0
+                {
+                    let w = windows[k];
+                    let focus = problem
+                        .calendar
+                        .availability()
+                        .iter()
+                        .find(|original| original.start <= w.start && w.end <= original.end)
+                        .map_or(0.5, |original| {
+                            problem.calendar.average_focus(original.start, original.end)
+                        });
+                    objective += weight(config.weights.energy_loss)
+                        * weight(task.cognitive_load).min(1.0)
+                        * (1.0 - focus)
+                        * load;
+                }
+            }
+            if !single {
+                rows.push(constraint!(selection == 1));
             }
         }
         placements.push(Placement {
             start,
             lower,
-            upper,
-            duration: elapsed,
+            finish,
+            finish_upper: finish_upper.min(upper + maximum as f64),
+            positive_duration: maximum > 0,
+            empty,
         });
+    }
+    if let Some(ratio) = ratio {
+        for (day, load) in daily_loads {
+            let capacity = (daily_capacity(problem, day) * ratio).floor();
+            rows.push(constraint!(load <= capacity));
+        }
     }
     for (load, w) in loads.into_iter().zip(windows) {
         let capacity = span(
@@ -355,23 +571,26 @@ fn solve_model(
         rows.push(constraint!(load <= capacity as f64));
     }
     for (i, a) in placements.iter().enumerate() {
-        if pinned[i].is_some() || a.duration == 0.0 {
+        if pinned[i].is_some() || !a.positive_duration {
             continue;
         }
         for (j, b) in placements.iter().enumerate().skip(i + 1) {
-            if pinned[j].is_some() || b.duration == 0.0 {
+            if pinned[j].is_some() || !b.positive_duration {
                 continue;
             }
-            let ab = a.upper + a.duration - b.lower;
-            let ba = b.upper + b.duration - a.lower;
+            let ab = a.finish_upper - b.lower;
+            let ba = b.finish_upper - a.lower;
             if ab <= 0.0 || ba <= 0.0 {
                 continue;
             }
             let before = vars.add(variable().binary());
+            let empty = a.empty.into_iter().chain(b.empty).sum::<Expression>();
             rows.push(constraint!(
-                a.start + a.duration <= b.start + ab * (1 - before)
+                a.finish.clone() <= b.start + ab * (1 - before + empty.clone())
             ));
-            rows.push(constraint!(b.start + b.duration <= a.start + ba * before));
+            rows.push(constraint!(
+                b.finish.clone() <= a.start + ba * (before + empty)
+            ));
         }
     }
     let ids: HashMap<_, _> = bounded
@@ -383,12 +602,11 @@ fn solve_model(
     for dep in &bounded.dependencies {
         let a = &placements[ids[&dep.from]];
         let b = &placements[ids[&dep.to]];
-        let lag = b.start - a.start
-            + match dep.kind {
-                DepKind::FinishToStart => -a.duration,
-                DepKind::StartToStart => 0.0,
-                DepKind::FinishToFinish => b.duration - a.duration,
-            };
+        let lag = match dep.kind {
+            DepKind::FinishToStart => b.start - a.finish.clone(),
+            DepKind::StartToStart => b.start - a.start,
+            DepKind::FinishToFinish => b.finish.clone() - a.finish.clone(),
+        };
         rows.push(constraint!(lag.clone() >= dep.min_lag as f64));
         if let Some(max) = dep.max_lag {
             rows.push(constraint!(lag <= max as f64));
@@ -423,12 +641,15 @@ fn solve_model(
             }
             // With the binary variables fixed, the time constraints are integer
             // difference bounds, so common nearest-minute rounding preserves them.
-            let offset = solution.value(p.start).round();
-            let start = (offset.is_finite() && (0.0..=horizon as f64).contains(&offset))
-                .then(|| problem.horizon_start.checked_add(offset as Minute))
-                .flatten();
+            let time = |value: f64| {
+                let offset = value.round();
+                (0.0..=horizon as f64)
+                    .contains(&offset)
+                    .then(|| problem.horizon_start.checked_add(offset as Minute))
+                    .flatten()
+            };
             let Some((start, end)) =
-                start.and_then(|s| s.checked_add(task.remaining_duration()).map(|e| (s, e)))
+                time(solution.value(p.start)).zip(time(solution.eval(&p.finish)))
             else {
                 return Err(conflict(
                     "HiGHS returned an invalid start or finish",
@@ -459,7 +680,7 @@ fn solve_model(
 mod tests {
     use super::*;
     use crate::model::{
-        Calendar, ContextTag, Deadline, Dependency, DurationDist, EnergySlot, Task,
+        ActivityKind, Calendar, ContextTag, Deadline, Dependency, EnergySlot, Task,
     };
     use crate::scenarios::{infeasible_cycle_and_overload, tight_zero_slack_bottleneck};
 
@@ -522,6 +743,108 @@ mod tests {
                 .map(|&(start, end)| ScheduledChunk { start, end })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn optimizes_elastic_duration_with_calendar_and_precedence() {
+        let mut p = problem(vec![task(1, 120), task(2, 20)], &[(0, 96), (100, 200)]);
+        p.horizon_end = 200;
+        p.tasks[0].duration_bounds = Some((60, 120));
+        p.tasks[0].deadline = soft(60);
+        p.tasks[1].release = 100;
+        p.dependencies.push(Dependency {
+            from: TaskId(1),
+            to: TaskId(2),
+            kind: DepKind::FinishToStart,
+            min_lag: 5,
+            max_lag: Some(5),
+        });
+
+        let config = MilpConfig {
+            baseline: Some(Schedule {
+                tasks: vec![entry(1, &[(0, 95)])],
+            }),
+            ..MilpConfig::default()
+        };
+        let result = solve_milp(&p, &config).unwrap();
+        assert_eq!(result.status, MilpStatus::Optimal);
+        let objective = result.objective.unwrap();
+        assert!(objective.is_feasible());
+        assert_eq!(objective.weighted_tardiness, 105.0);
+        assert_eq!(objective.makespan, 120.0);
+        let schedule = result.schedule.unwrap();
+        let elastic = schedule.get(TaskId(1)).unwrap();
+        assert!((60..=120).contains(&elastic.total_duration()));
+        assert_eq!(elastic, &entry(1, &[(0, 95)]));
+    }
+
+    #[test]
+    fn allows_an_elastic_remainder_to_be_empty_without_calendar_time() {
+        let mut p = problem(vec![task(1, 90)], &[]);
+        p.tasks[0].duration_bounds = Some((60, 120));
+        p.tasks[0].progress_done = 60;
+        let result = solve_milp(&p, &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Optimal);
+        assert_eq!(result.schedule.unwrap().tasks[0].total_duration(), 0);
+
+        p.tasks[0].progress_done = 59;
+        let result = solve_milp(&p, &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Infeasible);
+        assert!(result.schedule.is_none());
+    }
+
+    #[test]
+    fn daily_quota_spills_movable_work_but_excludes_rest_and_fixed_work() {
+        let mut p = problem(
+            vec![task(1, 60), task(2, 60), task(3, 40), task(4, 20)],
+            &[(0, 120), (1440, 1560)],
+        );
+        p.horizon_end = 1560;
+        p.tasks[0].deadline = soft(120);
+        p.tasks[1].kind = ActivityKind::Routine;
+        p.tasks[1].cognitive_load = 0.5;
+        p.tasks[1].duration_bounds = Some((60, 90));
+        p.tasks[2].fixed_start = Some(0);
+        p.tasks[3].kind = ActivityKind::Recovery;
+        p.tasks[3].deadline = soft(120);
+        p.execution_profile.hard_constraints.max_daily_work_ratio = Some(0.5);
+
+        let result = solve_milp(&p, &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Optimal);
+        assert_eq!(result.objective.unwrap().hard_violations, 0.0);
+        let schedule = result.schedule.unwrap();
+        assert!(schedule.get(TaskId(1)).unwrap().end().unwrap() <= 120);
+        assert!(schedule.get(TaskId(2)).unwrap().start().unwrap() >= 1440);
+        assert_eq!(schedule.get(TaskId(2)).unwrap().total_duration(), 60);
+        assert!(schedule.get(TaskId(4)).unwrap().end().unwrap() <= 120);
+
+        p.execution_profile.hard_constraints.max_daily_work_ratio = Some(0.49);
+        let result = solve_milp(&p, &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Infeasible);
+        assert!(result.schedule.is_none());
+    }
+
+    #[test]
+    fn daily_quota_counts_only_the_minutes_on_each_side_of_midnight() {
+        let mut p = problem(vec![task(1, 60), task(2, 15)], &[(1410, 1530)]);
+        p.horizon_end = 1530;
+        p.tasks[1].release = 1440;
+        p.execution_profile.hard_constraints.max_daily_work_ratio = Some(0.75);
+
+        let result = solve_milp(&p, &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Optimal);
+        assert_eq!(result.objective.unwrap().hard_violations, 0.0);
+        let schedule = result.schedule.unwrap();
+        assert_eq!(schedule.get(TaskId(1)), Some(&entry(1, &[(1418, 1478)])));
+
+        let result =
+            solve_milp_window(&p, &schedule, &[TaskId(2)], &MilpConfig::default()).unwrap();
+        assert_eq!(result.status, MilpStatus::Optimal);
+        assert_eq!(result.objective.unwrap().hard_violations, 0.0);
+        assert_eq!(
+            result.schedule.unwrap().get(TaskId(1)),
+            schedule.get(TaskId(1))
+        );
     }
 
     #[test]
