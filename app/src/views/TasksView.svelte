@@ -103,6 +103,15 @@
     showEditor = true;
   }
 
+  $effect(() => {
+    const request = store.editTaskRequest;
+    if (!request) return;
+    const task = request.id === undefined ? undefined : store.tasksById.get(request.id);
+    if (task) openEditTask(task);
+    else if (request.id === undefined) openNewTask();
+    store.editTaskRequest = null;
+  });
+
   function toggleDependency(depId: number) {
     if (dependencies.includes(depId)) {
       dependencies = dependencies.filter((d) => d !== depId);
@@ -173,17 +182,17 @@
     <!-- Header -->
     <div class="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
       <div>
-        <p class="font-mono text-xs uppercase tracking-[0.14em] text-ink-3">
+        <p class="font-mono text-xs text-ink-3">
           {ws.tasks.filter((t) => !t.completed).length} active · {ws.tasks.filter((t) => t.completed).length} done
         </p>
-        <h1 class="mt-1 font-serif text-3xl font-medium tracking-tight text-ink">
+        <h1 class="page-title">
           Tasks &amp; Projects
         </h1>
       </div>
       <button
         type="button"
         onclick={openNewTask}
-        class="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover"
+        class="button primary"
       >
         <Icon name="plus" size={16} />
         New Task
@@ -193,8 +202,8 @@
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
       <!-- Project Sidebar -->
       <aside aria-label="Projects" class="space-y-4 lg:col-span-4 xl:col-span-3">
-        <div class="rounded-xl border border-line bg-surface p-4">
-          <h2 class="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-ink-3">
+        <div class="lg:border-r lg:border-line lg:pr-4">
+          <h2 class="font-mono text-xs font-semibold text-ink-3">
             Projects
           </h2>
 
@@ -277,7 +286,7 @@
               <button
                 type="submit"
                 disabled={store.busy || !newProjectName.trim()}
-                class="rounded-md bg-ink px-3 py-1 text-xs font-medium text-surface hover:bg-ink-2 disabled:opacity-40"
+                class="button primary"
               >
                 Add
               </button>
@@ -286,127 +295,66 @@
         </div>
       </aside>
 
-      <!-- Task List -->
-      <div class="space-y-3 lg:col-span-8 xl:col-span-9">
-        {#if filteredTasks.length === 0}
-          <div class="rounded-xl border border-dashed border-line-strong bg-surface p-8 text-center">
-            <p class="text-sm text-ink-2">No tasks in this view.</p>
-          </div>
-        {:else}
+      <div class="overflow-x-auto lg:col-span-8 xl:col-span-9">
+        <table class="w-full min-w-[660px] text-left">
+          <thead class="border-y border-line text-xs text-ink-3"><tr>
+            {#each ['Task', 'PERT', 'Deadline', 'Load', 'Protection', 'Dependencies', 'Slack', 'Actions'] as column}
+              <th scope="col" class="px-2 py-2 font-normal" class:text-right={column === 'PERT'}><span class:sr-only={column === 'Actions'}>{column}</span></th>
+            {/each}
+          </tr></thead>
+          <tbody class="divide-y divide-line border-b border-line">
           {#each filteredTasks as task (task.id)}
-            {@const proj =
-              task.project_id != null ? store.projectsById.get(task.project_id) : undefined}
-            {@const expected = expectedPertMinutes(task.duration)}
-            {@const pct = Math.min(100, Math.round((task.progress_done / Math.max(1, expected)) * 100))}
-            <article class="rounded-xl border border-line bg-surface p-4">
-              <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="flex min-w-0 flex-1 items-start gap-3">
-                  <button
-                    type="button"
-                    onclick={() => toggleComplete(task)}
-                    aria-label={task.completed ? `Mark ${task.name} incomplete` : `Mark ${task.name} complete`}
-                    class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded border {task.completed
-                      ? 'border-accent bg-accent text-white'
-                      : 'border-line-strong bg-surface hover:border-accent'}"
-                  >
-                    {#if task.completed}
-                      <Icon name="check" size={13} />
-                    {/if}
-                  </button>
-
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <h3
-                        class="text-sm font-semibold {task.completed
-                          ? 'text-ink-3 line-through'
-                          : 'text-ink'}"
-                      >
-                        {task.name}
-                      </h3>
-                      {#if proj}
-                        <span class="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px] font-medium text-ink-2">
-                          <span
-                            class="h-1.5 w-1.5 rounded-full"
-                            style:background-color={proj.color}
-                            aria-hidden="true"
-                          ></span>
-                          {proj.name}
-                        </span>
-                      {/if}
-                      <span class="rounded bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-3">
-                        {task.kind} · {task.protection}
-                      </span>
-                    </div>
-
-                    <div class="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-ink-3 tabular-nums">
-                      <span>PERT {formatDuration(expected)} ({task.duration.optimistic}/{task.duration.likely}/{task.duration.pessimistic}m)</span>
-                      <span>P{task.priority}</span>
-                      <span>Load {Math.round(task.cognitive_load * 100)}%</span>
-                      {#if task.deadline !== null}
-                        <span>Due {formatDayTime(task.deadline)} ({task.deadline_kind})</span>
-                      {/if}
-                      {#if task.dependencies.length > 0}
-                        <span>Deps: {task.dependencies.length}</span>
-                      {/if}
-                    </div>
-
-                    <!-- Progress Bar -->
-                    <div class="mt-2.5 flex items-center gap-3">
-                      <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                        <div
-                          class="h-full rounded-full bg-accent transition-all"
-                          style:width={`${pct}%`}
-                        ></div>
-                      </div>
-                      <span class="font-mono text-[11px] text-ink-3 tabular-nums">
-                        {pct}%
-                      </span>
-                    </div>
-                  </div>
+            {@const est = expectedPertMinutes(task.duration)}
+            {@const max = Math.max(120, task.duration.pessimistic)}
+            {@const plannedEnd = Math.max(ws.settings.current_time, ...ws.schedule.filter((b) => b.task_id === task.id).map((b) => b.end))}
+            {@const slack = task.deadline === null || task.completed ? null : task.deadline-plannedEnd}
+            <tr class="hover:bg-muted">
+              <td class="px-2 py-2">
+                <div class="flex min-w-40 items-center gap-2">
+                  <input type="checkbox" checked={task.completed} onchange={() => toggleComplete(task)} aria-label={'Complete '+task.name} class="accent-accent" />
+                  <div><button type="button" class="text-left font-medium hover:underline" onclick={() => openEditTask(task)}>{task.name}</button>
+                    <p class="text-xs text-ink-3">{task.project_id === null ? 'No project' : store.projectsById.get(task.project_id)?.name ?? 'No project'}{task.progress_done ? ' · '+formatDuration(task.progress_done)+' logged' : ''}</p></div>
                 </div>
-
-                <div class="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onclick={() => openEditTask(task)}
-                    class="rounded-md border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-muted"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => store.deleteTask(task.id)}
-                    class="rounded-md p-1.5 text-ink-3 hover:bg-danger-soft hover:text-danger"
-                    aria-label={`Delete task ${task.name}`}
-                  >
-                    <Icon name="trash" size={15} />
-                  </button>
+              </td>
+              <td class="px-2 text-right">
+                <span class="whitespace-nowrap font-medium">{est} min</span>
+                <div class="relative ml-auto mt-1.5 h-0.5 w-12 bg-line" aria-hidden="true">
+                  <span class="absolute h-0.5 bg-quiet" style:left={task.duration.optimistic/max*100+'%'} style:width={(task.duration.pessimistic-task.duration.optimistic)/max*100+'%'}></span>
+                  <span class="absolute -top-0.5 h-1.5 w-px bg-ink" style:left={est/max*100+'%'}></span>
                 </div>
-              </div>
-            </article>
+              </td>
+              <td class="whitespace-nowrap px-2 text-xs" class:text-danger={slack !== null && slack < 0}>{task.deadline === null ? '—' : formatDayTime(task.deadline)}</td>
+              <td class="px-2 text-xs text-ink-3">{Math.round(task.cognitive_load*100)}%</td>
+              <td class="whitespace-nowrap px-2 text-xs"><span aria-hidden="true">{task.protection === 'Flexible' || task.protection === 'Discretionary' ? '◦' : '•'}</span> {task.protection}</td>
+              <td class="px-2 text-xs text-ink-3">{task.dependencies.map((id) => store.tasksById.get(id)?.name ?? '#'+id).join(', ') || '—'}</td>
+              <td class="whitespace-nowrap px-2 text-xs" class:text-danger={slack !== null && slack < 0}>{slack === null ? '—' : (slack < 0 ? '−' : '')+formatDuration(Math.abs(slack))}</td>
+              <td class="px-2"><button type="button" class="flex size-[30px] items-center justify-center rounded-md text-ink-3 hover:bg-hover" aria-label={'Delete '+task.name} onclick={() => store.deleteTask(task.id)}><Icon name="trash" size={14} /></button></td>
+            </tr>
+          {:else}
+            <tr><td colspan="8" class="py-5 text-ink-3">No tasks in this view.</td></tr>
           {/each}
-        {/if}
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
 
-  <!-- Task Create/Edit Modal -->
   {#if showEditor}
     <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      class="fixed inset-0 z-50 flex justify-end bg-ink/30"
       role="presentation"
       onclick={(e) => {
         if (e.target === e.currentTarget) showEditor = false;
       }}
     >
       <div
-        class="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-line-strong bg-surface p-6 shadow-xl"
+        class="h-full w-full max-w-[440px] overflow-y-auto border-l border-line bg-surface p-6"
         role="dialog"
         aria-modal="true"
         aria-labelledby="task-editor-title"
       >
         <div class="flex items-center justify-between">
-          <h2 id="task-editor-title" class="font-serif text-2xl font-medium text-ink">
+          <h2 id="task-editor-title" class="page-title">
             {editingTaskId === null ? 'New Task' : 'Edit Task'}
           </h2>
           <button
@@ -446,11 +394,11 @@
             </div>
           </div>
 
-          <fieldset class="rounded-lg border border-line bg-canvas/50 p-3">
+          <fieldset class="border-t border-line pt-3">
             <legend class="px-1 text-xs font-medium text-ink-2">PERT Duration (minutes)</legend>
             <div class="mt-1 grid grid-cols-3 gap-3">
               <div>
-                <label for="t-opt" class="block text-[11px] text-ink-3">Optimistic</label>
+                <label for="t-opt" class="block text-xs text-ink-3">Optimistic</label>
                 <input
                   id="t-opt"
                   type="number"
@@ -461,7 +409,7 @@
                 />
               </div>
               <div>
-                <label for="t-likely" class="block text-[11px] text-ink-3">Likely</label>
+                <label for="t-likely" class="block text-xs text-ink-3">Likely</label>
                 <input
                   id="t-likely"
                   type="number"
@@ -472,7 +420,7 @@
                 />
               </div>
               <div>
-                <label for="t-pess" class="block text-[11px] text-ink-3">Pessimistic</label>
+                <label for="t-pess" class="block text-xs text-ink-3">Pessimistic</label>
                 <input
                   id="t-pess"
                   type="number"
@@ -541,7 +489,7 @@
             />
           </div>
 
-          <div class="rounded-lg border border-line bg-canvas/50 p-3">
+          <div class="border-t border-line pt-3">
             <label class="flex items-center gap-2 text-xs font-medium text-ink">
               <input type="checkbox" bind:checked={hasDeadline} class="accent-accent" />
               Deadline
@@ -549,7 +497,7 @@
             {#if hasDeadline}
               <div class="mt-2.5 grid grid-cols-3 gap-3">
                 <div>
-                  <label for="t-dead-day" class="block text-[11px] text-ink-3">Day</label>
+                  <label for="t-dead-day" class="block text-xs text-ink-3">Day</label>
                   <select
                     id="t-dead-day"
                     bind:value={deadlineDay}
@@ -561,7 +509,7 @@
                   </select>
                 </div>
                 <div>
-                  <label for="t-dead-time" class="block text-[11px] text-ink-3">Time</label>
+                  <label for="t-dead-time" class="block text-xs text-ink-3">Time</label>
                   <input
                     id="t-dead-time"
                     type="time"
@@ -570,7 +518,7 @@
                   />
                 </div>
                 <div>
-                  <label for="t-dead-kind" class="block text-[11px] text-ink-3">Kind</label>
+                  <label for="t-dead-kind" class="block text-xs text-ink-3">Kind</label>
                   <select
                     id="t-dead-kind"
                     bind:value={deadlineKind}
@@ -585,7 +533,7 @@
           </div>
 
           {#if ws.tasks.filter((t) => t.id !== editingTaskId).length > 0}
-            <fieldset class="rounded-lg border border-line bg-canvas/50 p-3">
+            <fieldset class="border-t border-line pt-3">
               <legend class="px-1 text-xs font-medium text-ink-2">Dependencies</legend>
               <div class="mt-1 grid max-h-32 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
                 {#each ws.tasks.filter((t) => t.id !== editingTaskId) as other}
@@ -614,7 +562,7 @@
             <button
               type="submit"
               disabled={store.busy}
-              class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              class="button primary"
             >
               {editingTaskId === null ? 'Create & Schedule' : 'Save Changes'}
             </button>

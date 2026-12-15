@@ -10,12 +10,15 @@
   let targetSleepHours = $state(8);
   let focusCapMin = $state(120);
   let initialized = $state(false);
+  let step = $state(1);
+  let holistic = $state(true);
 
   $effect(() => {
     if (initial && !initialized) {
       chronotype = initial.chronotype;
       targetSleepHours = Number((initial.target_sleep_min / 60).toFixed(1));
       focusCapMin = initial.sustainable_focus_cap_min;
+      holistic = initial.holistic_24h;
       initialized = true;
     }
   });
@@ -32,7 +35,7 @@
         chronotype,
         target_sleep_min: Math.round(targetSleepHours * 60),
         sustainable_focus_cap_min: focusCapMin,
-        holistic_24h: true,
+        holistic_24h: holistic,
       },
       loadSample,
     );
@@ -45,15 +48,14 @@
     role="presentation"
   >
     <div
-      class="w-full max-w-lg rounded-xl border border-line-strong bg-surface p-6 shadow-xl"
+      class="w-full max-w-2xl rounded-md border border-line-strong bg-surface p-6 shadow-xl"
       role="dialog"
       aria-modal="true"
       aria-labelledby="onboarding-title"
     >
       <div class="flex items-start justify-between gap-4">
         <div>
-          <p class="font-mono text-xs uppercase tracking-[0.14em] text-ink-3">Ordo Setup</p>
-          <h2 id="onboarding-title" class="mt-1 font-serif text-2xl font-medium text-ink">
+          <h2 id="onboarding-title" class="page-title">
             Configure your rhythm
           </h2>
         </div>
@@ -69,30 +71,34 @@
         {/if}
       </div>
 
+      <ol aria-label="Setup steps" class="mt-4 flex gap-4 border-b border-line pb-3 text-xs">
+        <li aria-current={step === 1 ? 'step' : undefined}>Chronotype</li>
+        <li aria-current={step === 2 ? 'step' : undefined}>Guardrails</li>
+      </ol>
       <div class="mt-6 space-y-5">
+        {#if step === 1}
         <fieldset>
-          <legend class="text-sm font-medium text-ink">Chronotype</legend>
-          <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <legend class="section-title">When are you most alert?</legend>
+          <div class="mt-2 divide-y divide-line border-y border-line">
             {#each chronotypes as item}
               <label
-                class="flex flex-col rounded-lg border p-3 transition-colors {chronotype === item.id
-                  ? 'border-accent bg-accent-soft text-ink'
-                  : 'border-line bg-canvas/50 text-ink-2 hover:border-line-strong'}"
+                class="flex flex-wrap items-center gap-3 px-2 py-3 hover:bg-muted"
               >
                 <input
                   type="radio"
                   name="onboarding-chronotype"
                   value={item.id}
                   bind:group={chronotype}
-                  class="sr-only"
+                  class="accent-accent"
                 />
                 <span class="text-sm font-semibold text-ink">{item.label}</span>
-                <span class="mt-1 font-mono text-[11px] text-ink-3">{item.window}</span>
+                <span class="ml-auto text-xs text-ink-3">{item.window}</span>
               </label>
             {/each}
           </div>
         </fieldset>
-
+        {:else}
+        <h3 class="section-title">Set your planning guardrails</h3>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label for="onb-sleep" class="flex items-center justify-between text-sm font-medium text-ink">
@@ -126,22 +132,32 @@
             />
           </div>
         </div>
+        <label class="flex items-center justify-between border-y border-line py-3">
+          Include sleep, meals and recovery
+          <input type="checkbox" role="switch" bind:checked={holistic} class="accent-accent" />
+        </label>
+        {/if}
       </div>
 
       <div class="mt-7 flex flex-wrap items-center justify-end gap-2.5 border-t border-line pt-4">
+        {#if step === 1}
+        <button type="button" class="button primary order-last" onclick={() => step = 2}>Continue</button>
+        {:else}
+        <button type="button" class="button mr-auto" onclick={() => step = 1}>Back</button>
         <button
           type="button"
           disabled={store.busy}
           onclick={() => finish(false)}
-          class="rounded-lg border border-line-strong bg-surface px-4 py-2 text-sm font-medium text-ink hover:bg-muted disabled:opacity-50"
+          class="button primary order-last"
         >
-          Keep Current Tasks
+          {store.workspace?.tasks.length ? 'Keep current tasks' : 'Start with empty workspace'}
         </button>
+        {/if}
         <button
           type="button"
           disabled={store.busy}
           onclick={() => finish(true)}
-          class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+          class="button"
         >
           Load Sample Week
         </button>

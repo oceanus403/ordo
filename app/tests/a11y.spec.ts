@@ -46,6 +46,8 @@ test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
     // 3. 7-Day Holistic Calendar View + Block Inspector
     await nav.getByRole('button', { name: 'Calendar', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Calendar', level: 1 })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Waking (06–23)' })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: '24 h' }).click();
     await assertNoSeriousA11yViolations(page, 'Calendar View (24h)');
 
     await page.getByRole('button', { name: 'Waking (06–23)' }).click();
@@ -108,5 +110,46 @@ test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
       'aria-pressed',
       'true',
     );
+  });
+
+  test('Empty Today opens the task editor and Quick actions handles no matches', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('button', { name: 'Start with empty workspace' }).click();
+    await expect(page.getByRole('button', { name: 'Auto-schedule' })).toBeDisabled();
+    await page.getByRole('button', { name: 'Create first task' }).click();
+    await expect(page.getByRole('dialog', { name: 'New Task' })).toBeVisible();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await page.keyboard.press('Control+k');
+    const palette = page.getByRole('dialog', { name: 'Quick actions' });
+    await assertNoSeriousA11yViolations(page, 'Quick actions');
+    const search = palette.getByRole('textbox', { name: 'Search commands or tasks' });
+    await search.fill('nothing matches this');
+    await expect(palette.getByText('No matches')).toBeVisible();
+    await search.press('Enter');
+    await expect(palette).toBeVisible();
+    await search.fill('Go to Calendar');
+    await search.press('Enter');
+    await expect(palette).toBeHidden();
+    await expect(page.getByRole('heading', { name: 'Calendar', level: 1 })).toBeVisible();
+  });
+
+  test('A conflicting fixed meeting can be dismissed or moved to the suggested slot', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Load Sample Week' }).click();
+    await page.getByRole('button', { name: 'Sudden Meeting' }).click();
+    await page.getByLabel('Meeting Title').fill('Project sync');
+    await page.getByLabel('Start', { exact: true }).fill('11:15');
+    await page.getByLabel('End', { exact: true }).fill('11:30');
+    await page.getByRole('button', { name: 'Replan Schedule' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Meeting overlaps protected time' });
+    await expect(dialog.getByText('Weekly Planning Sync')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Auto-schedule' })).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Edit meeting' }).click();
+    await expect(page.getByLabel('Meeting Title')).toHaveValue('Project sync');
+    await page.getByRole('button', { name: 'Replan Schedule' }).click();
+    await dialog.getByRole('button', { name: /^Use \d{2}:\d{2}/ }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('status')).toContainText('Schedule replanned');
   });
 });

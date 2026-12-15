@@ -1,26 +1,35 @@
+@import "@fontsource-variable/inter";
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #f6f4ef;
-  --color-surface: #fdfcf9;
-  --color-muted: #ece8df;
-  --color-hover: #e5e0d4;
-  --color-ink: #1c1917;
-  --color-ink-2: #4a443f;
-  --color-ink-3: #635b54;
-  --color-line: #ded8cc;
-  --color-line-strong: #c2b9aa;
-  --color-accent: #2c4c3b;
-  --color-accent-hover: #1f382b;
-  --color-accent-soft: #e3ece6;
-  --color-danger: #992b24;
-  --color-danger-soft: #f7e6e4;
-  --color-warn: #7c4d0f;
-  --color-warn-soft: #f6ecda;
+  --color-canvas: #fff;
+  --color-surface: #fff;
+  --color-muted: #f6f5f4;
+  --color-hover: #eaeae8;
+  --color-ink: #111;
+  --color-ink-2: #505050;
+  --color-ink-3: #6b6b6b;
+  --color-quiet: #9b9b9b;
+  --color-line: #eaeae8;
+  --color-line-strong: #e2e2df;
+  --color-accent: #18181b;
+  --color-accent-hover: #333338;
+  --color-accent-soft: #f6f5f4;
+  --color-danger: #dc2626;
+  --color-danger-soft: #fef2f2;
+  --color-warn: #9a5b13;
+  --color-warn-soft: #fdf3e3;
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Inter Variable", sans-serif;
+  --font-serif: var(--font-sans);
+  --font-mono: var(--font-sans);
+  --text-base: 13px;
+  --text-sm: 13px;
+  --text-xs: 12px;
+  --text-lg: 14px;
+  --text-xl: 14px;
+  --text-2xl: 22px;
+  --text-3xl: 22px;
 }
 
 @layer base {
@@ -30,6 +39,8 @@
     background-color: var(--color-canvas);
     color: var(--color-ink);
     font-family: var(--font-sans);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -47,6 +58,35 @@
     cursor: pointer;
   }
 }
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 6px;
+  background: white;
+  padding-inline: 12px;
+  font-weight: 500;
+}
+.button:hover:not(:disabled) { background: var(--color-muted); }
+.button.primary { background: var(--color-accent); color: white; border-color: var(--color-accent); }
+.button.primary:hover:not(:disabled) { background: var(--color-accent-hover); }
+.button:disabled, .button.primary:disabled { color: var(--color-ink-3); background: var(--color-muted); border-color: var(--color-line); cursor: default; }
+.page-title { font-size: 22px; font-weight: 600; letter-spacing: -.02em; line-height: 28px; }
+.section-title { font-size: 14px; font-weight: 600; }
+.desktop-dialog::backdrop { background: rgb(17 17 17 / .38); }
+.button[aria-pressed="true"] { background: var(--color-muted); }
+.calendar-grid { display: grid; grid-template-columns: 94px repeat(7, minmax(0, 1fr)); }
+.calendar-tone { background: var(--event-bg); color: var(--event-ink); border-color: color-mix(in srgb, var(--event-ink) 36%, var(--event-bg)); }
+.calendar-tone[data-kind="task"] { --event-bg: #ebf3fe; --event-ink: #1d4ed8; }
+.calendar-tone[data-kind="sleep"] { --event-bg: #eef2f6; --event-ink: #334155; }
+.calendar-tone[data-kind="meal"] { --event-bg: #fdf3e3; --event-ink: #9a5b13; }
+.calendar-tone[data-kind="recovery"] { --event-bg: #ecf6ee; --event-ink: #2e6f40; }
+.calendar-tone[data-kind="free"] { --event-bg: #faf0ec; --event-ink: #9a4a35; }
+.calendar-tone[data-kind="fixed"] { --event-bg: #f3f3f1; --event-ink: #404040; }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;

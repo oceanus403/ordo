@@ -73,18 +73,15 @@
   <div class="space-y-6">
     <!-- Header -->
     <div class="border-b border-line pb-4">
-      <p class="font-mono text-xs uppercase tracking-[0.14em] text-ink-3">
-        Physiology &amp; Constraints
-      </p>
-      <h1 class="mt-1 font-serif text-3xl font-medium tracking-tight text-ink">
+      <h1 class="page-title">
         Settings
       </h1>
     </div>
 
     <div class="grid grid-cols-1 gap-6 xl:grid-cols-12">
       <!-- Left: Rhythm & Constraints -->
-      <section aria-labelledby="rhythm-heading" class="space-y-5 rounded-xl border border-line bg-surface p-5 xl:col-span-6">
-        <h2 id="rhythm-heading" class="font-serif text-xl font-medium text-ink">
+      <section aria-labelledby="rhythm-heading" class="space-y-5 border-t border-line pt-4 xl:col-span-6">
+        <h2 id="rhythm-heading" class="section-title">
           Rhythm &amp; Focus Guardrails
         </h2>
 
@@ -102,13 +99,13 @@
                   : 'border-line bg-canvas/40 text-ink-2 hover:border-line-strong'}"
               >
                 <span class="block text-sm font-semibold text-ink">{item.label}</span>
-                <span class="mt-1 block font-mono text-[11px] text-ink-3">{item.detail}</span>
+                <span class="mt-1 block text-xs text-ink-3">{item.detail}</span>
               </button>
             {/each}
           </div>
         </fieldset>
 
-        <div class="flex items-center justify-between rounded-lg border border-line bg-canvas/50 px-3.5 py-3">
+        <div class="flex items-center justify-between border-y border-line py-3">
           <div>
             <p class="text-sm font-medium text-ink">Holistic 24h Mode</p>
             <p class="text-xs text-ink-3">Schedule sleep, meals, recovery, and discretionary rest</p>
@@ -171,7 +168,7 @@
 
         <!-- Workspace Actions -->
         <div class="space-y-3 border-t border-line pt-4">
-          <p class="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-ink-3">
+          <p class="font-mono text-xs font-semibold text-ink-3">
             Workspace
           </p>
           <div class="flex flex-wrap gap-2">
@@ -200,7 +197,7 @@
             <button
               type="button"
               onclick={() => store.resetWorkspace()}
-              class="rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-95"
+              class="button"
             >
               Reset Workspace
             </button>
@@ -209,8 +206,8 @@
       </section>
 
       <!-- Right: Blocked Calendar Windows -->
-      <section aria-labelledby="blocks-heading" class="space-y-4 rounded-xl border border-line bg-surface p-5 xl:col-span-6">
-        <h2 id="blocks-heading" class="font-serif text-xl font-medium text-ink">
+      <section aria-labelledby="blocks-heading" class="space-y-4 border-t border-line pt-4 xl:col-span-6">
+        <h2 id="blocks-heading" class="section-title">
           Fixed Meetings &amp; Blocked Windows
         </h2>
 
@@ -236,7 +233,7 @@
         </ul>
 
         <form onsubmit={addBlock} class="space-y-3 border-t border-line pt-4">
-          <p class="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-ink-3">
+          <p class="font-mono text-xs font-semibold text-ink-3">
             Add Calendar Window
           </p>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -301,7 +298,7 @@
             <button
               type="submit"
               disabled={store.busy}
-              class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              class="button primary"
             >
               Add Window
             </button>

@@ -1,15 +1,21 @@
 <script lang="ts">
   // SPDX-License-Identifier: AGPL-3.0-only
-  import { styleForActivity } from '../lib/mockEngine';
+  import { circadianAlertness } from '../lib/mockEngine';
   import { store } from '../lib/store.svelte';
-  import { formatDayTime, formatDuration, formatRange } from '../lib/time';
+  import { expectedPertMinutes, formatDayTime, formatDuration, formatRange, minuteOfDay, WEEK_MIN } from '../lib/time';
   import Icon from './Icon.svelte';
 
   const block = $derived(store.inspectedBlock);
   const project = $derived(
     block?.project_id != null ? store.projectsById.get(block.project_id) : undefined,
   );
-  const style = $derived(block ? styleForActivity(block.kind, project?.color) : null);
+  const ws = $derived(store.workspace);
+  const task = $derived(block?.task_id == null ? undefined : store.tasksById.get(block.task_id));
+  const perturbation = $derived(block && ws ? ws.schedule.filter((entry) =>
+    entry.id !== block.id && entry.start < block.end + 15 && entry.end > block.end
+  ) : []);
+  const deadlineRisk = $derived(!!(block && task?.deadline != null && block.end + 15 > task.deadline));
+  const horizonRisk = $derived(!!(block && block.end + 15 > WEEK_MIN));
 
   let effortMin = $state(30);
   let overrunMin = $state(0);
@@ -40,16 +46,16 @@
   }
 </script>
 
-{#if block && style}
+{#if block && ws}
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+    class="fixed inset-0 z-50 flex justify-end bg-ink/30"
     role="presentation"
     onclick={(e) => {
       if (e.target === e.currentTarget) store.inspectBlock(null);
     }}
   >
     <div
-      class="w-full max-w-md rounded-xl border border-line-strong bg-surface p-5 shadow-xl"
+      class="h-full w-full max-w-[430px] overflow-y-auto border-l border-line bg-surface p-6"
       role="dialog"
       aria-modal="true"
       aria-labelledby="inspector-title"
@@ -57,26 +63,16 @@
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <span
-              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
-              style:background-color={block.kind === 'Task' ? '#ece8df' : style.badge}
-              style:color={block.kind === 'Task' ? '#1c1917' : style.text}
-            >
-              {block.kind}
-            </span>
+            <span class="text-xs text-ink-3">{block.kind}</span>
             <span class="font-mono text-xs text-ink-3">{block.protection}</span>
             {#if project}
               <span class="inline-flex items-center gap-1.5 text-xs font-medium text-ink-2">
-                <span
-                  class="h-2 w-2 rounded-full"
-                  style:background-color={project.color}
-                  aria-hidden="true"
-                ></span>
+
                 {project.name}
               </span>
             {/if}
           </div>
-          <h2 id="inspector-title" class="mt-2 font-serif text-xl font-medium text-ink">
+          <h2 id="inspector-title" class="mt-2 page-title">
             {block.title}
           </h2>
           <p class="mt-1 font-mono text-xs text-ink-2 tabular-nums">
@@ -94,7 +90,7 @@
         </button>
       </div>
 
-      <dl class="mt-4 grid grid-cols-3 gap-2 rounded-lg border border-line bg-canvas/70 p-3 text-xs">
+      <dl class="mt-4 grid grid-cols-3 gap-2 border-y border-line py-3 text-xs">
         <div>
           <dt class="text-ink-3">Cognitive Load</dt>
           <dd class="mt-0.5 font-mono font-medium text-ink tabular-nums">
@@ -114,6 +110,50 @@
           </dd>
         </div>
       </dl>
+
+      <section class="mt-4" aria-labelledby="why-here-heading">
+        <h3 id="why-here-heading" class="section-title">Why here</h3>
+        <dl class="mt-2 divide-y divide-line text-xs">
+          <div class="flex justify-between gap-3 py-2"><dt>Estimated circadian alertness</dt><dd>{Math.round(circadianAlertness(ws.settings.chronotype, minuteOfDay(block.start)) * 100)}%</dd></div>
+          {#if task}
+            <div class="flex justify-between gap-3 py-2"><dt>Deadline</dt><dd>{task.deadline === null ? 'None' : formatDayTime(task.deadline)}</dd></div>
+            <div class="flex justify-between gap-3 py-2"><dt>Dependencies</dt><dd class="text-right">{task.dependencies.map((id) => {
+              const dependency = store.tasksById.get(id);
+              const slots = ws.schedule.filter((entry) => entry.task_id === id);
+              const satisfied = dependency?.completed || (slots.length > 0 && slots.every((entry) => entry.end <= block.start));
+              return (dependency?.name ?? '#' + id) + (satisfied ? ' ✓' : ' (unresolved)');
+            }).join(', ') || 'None'}</dd></div>
+            {#if task.deadline !== null}
+              {@const slack = task.deadline - Math.max(block.end, ...ws.schedule.filter((entry) => entry.task_id === task.id).map((entry) => entry.end))}
+              <div class="flex justify-between gap-3 py-2"><dt>Remaining slack</dt><dd class:text-danger={slack < 0}>{slack} min</dd></div>
+            {/if}
+          {:else}
+            <div class="flex justify-between gap-3 py-2"><dt>Placement</dt><dd>{block.kind === 'Blocked' || block.kind === 'Meeting' ? 'Fixed calendar time' : 'Scheduled activity'}</dd></div>
+          {/if}
+        </dl>
+      </section>
+      {#if task}
+        {@const max = Math.max(task.duration.pessimistic, 1)}
+        <section class="mt-4 border-t border-line pt-3">
+          <h3 class="section-title">PERT range</h3>
+          <p class="mt-1 text-xs text-ink-3">{task.duration.optimistic} / {task.duration.likely} / {task.duration.pessimistic} min</p>
+          <div class="relative my-2 h-1 bg-line" aria-hidden="true">
+            <span class="absolute inset-y-0 right-0 bg-quiet" style:left={task.duration.optimistic/max*100+'%'}></span>
+            <span class="absolute -top-0.5 h-2 w-px bg-ink" style:left={Math.min(100, expectedPertMinutes(task.duration)/max*100)+'%'}></span>
+          </div>
+        </section>
+      {/if}
+      <section class="mt-4 border-t border-line pt-3">
+        <h3 class="section-title">Schedule impact · +15 min</h3>
+        <p class="mt-1 text-xs">New end: {formatDayTime(block.end + 15)}</p>
+        {#if horizonRisk}<p class="mt-1 text-xs text-danger">Extends beyond this week.</p>{/if}
+        {#if deadlineRisk}<p class="mt-1 text-xs text-danger">Extends past the deadline.</p>{/if}
+        {#each perturbation as entry (entry.id)}
+          <p class="mt-1 text-xs text-danger">Overlaps {entry.title} · {formatRange(entry.start, entry.end)}{entry.protection === 'Flexible' || entry.protection === 'Discretionary' ? ' (would need to move)' : ' (protected)'}</p>
+        {:else}
+          {#if !horizonRisk && !deadlineRisk}<p class="mt-1 text-xs text-ink-3">No overlap with another block.</p>{/if}
+        {/each}
+      </section>
 
       {#if block.task_id !== null && !block.completed}
         <div class="mt-4 space-y-3 border-t border-line pt-4">

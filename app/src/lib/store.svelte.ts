@@ -30,6 +30,8 @@ class WorkspaceStore {
   workspace = $state<WorkspaceState | null>(null);
   gapDispatch = $state<GapDispatchSuggestion | null>(null);
   activeView = $state<NavView>('today');
+  editTaskRequest = $state<{ id?: number } | null>(null);
+  reviewingReplan = $state(false);
   busy = $state(false);
   notice = $state<string | null>(null);
   inspectedBlock = $state<ScheduledBlock | null>(null);
@@ -176,6 +178,7 @@ class WorkspaceStore {
   }
 
   async runAutoSchedule(): Promise<void> {
+    if (this.reviewingReplan) return;
     await this.commit(() => api.runAutoSchedule(), 'Schedule recomputed');
   }
 

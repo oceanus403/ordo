@@ -1,6 +1,6 @@
 <script lang="ts">
   // SPDX-License-Identifier: AGPL-3.0-only
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import BlockInspectorModal from './components/BlockInspectorModal.svelte';
   import Icon from './components/Icon.svelte';
   import OnboardingModal from './components/OnboardingModal.svelte';
@@ -23,12 +23,46 @@
     { id: 'routines', label: 'Routines', icon: 'repeat', shortcut: '4' },
     { id: 'settings', label: 'Settings', icon: 'sliders', shortcut: '5' },
   ];
+  let palette: HTMLDialogElement;
+  let search: HTMLInputElement;
+  let query = $state('');
+  let paletteOpen = $state(false);
+  const commands = $derived([
+    { title: 'Auto-schedule', run: () => store.runAutoSchedule(), disabled: !store.pendingTaskCount || store.busy || store.reviewingReplan },
+    { title: 'New task', disabled: !store.workspace, run: () => { store.editTaskRequest = {}; store.setView('tasks'); } },
+    ...navItems.map((item) => ({ title: 'Go to ' + item.label, run: () => store.setView(item.id), disabled: false })),
+    ...[...store.tasksById.values()].map((task) => ({
+      title: task.name, disabled: false,
+      run: () => { store.setView('tasks'); store.editTaskRequest = { id: task.id }; },
+    })),
+  ].filter((item) => item.title.toLowerCase().includes(query.trim().toLowerCase())));
+
+  async function openPalette() {
+    query = '';
+    if (!palette.open) palette.showModal();
+    paletteOpen = true;
+    await tick();
+    search.focus();
+  }
+
+  function runCommand(item?: (typeof commands)[number]) {
+    if (!item || item.disabled) return;
+    palette.close();
+    void item.run();
+  }
 
   onMount(() => {
     store.init();
   });
 
   function handleKeydown(event: KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      if (store.showOnboarding || store.inspectedBlock) return;
+      event.preventDefault();
+      if (palette.open) palette.close(); else void openPalette();
+      return;
+    }
+    if (palette.open) return;
     if (event.key === 'Escape') {
       if (store.inspectedBlock) {
         store.inspectBlock(null);
@@ -68,49 +102,33 @@
 </a>
 
 <div class="flex min-h-screen flex-col bg-canvas text-ink md:flex-row">
-  <!-- Editorial Navigation Rail -->
-  <aside class="border-b border-line bg-surface md:w-56 md:shrink-0 md:border-r md:border-b-0">
-    <div class="flex items-center justify-between px-4 py-4 md:block md:px-5 md:py-6">
-      <div class="flex items-baseline gap-2">
-        <span class="font-serif text-2xl font-medium tracking-tight text-ink">Ordo</span>
-        <span class="font-mono text-[10px] uppercase tracking-[0.16em] text-ink-3">Holistic</span>
-      </div>
-
-      <nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto md:mt-8 md:flex-col md:items-stretch md:gap-1">
-        {#each navItems as item}
-          {@const active = store.activeView === item.id}
-          <button
-            type="button"
-            onclick={() => store.setView(item.id)}
-            aria-current={active ? 'page' : undefined}
-            class="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium {active
-              ? 'bg-accent text-white'
-              : 'text-ink-2 hover:bg-muted hover:text-ink'}"
-          >
-            <span class="flex items-center gap-2.5">
-              <Icon name={item.icon} size={17} />
-              <span>{item.label}</span>
-            </span>
-            {#if item.id === 'tasks' && store.pendingTaskCount > 0}
-              <span
-                class="hidden rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums md:inline-block {active
-                  ? 'bg-white/20 text-white'
-                  : 'bg-muted text-ink-2'}"
-              >
-                {store.pendingTaskCount}
-              </span>
-            {/if}
-          </button>
-        {/each}
-      </nav>
+  <aside class="flex flex-col gap-4 border-b border-line bg-muted px-2.5 py-4 md:sticky md:top-0 md:h-screen md:w-[220px] md:shrink-0 md:border-r md:border-b-0">
+    <div class="section-title px-2.5">Ordo</div>
+    <nav aria-label="Primary" class="flex flex-wrap gap-1 md:mt-3 md:flex-col">
+      {#each navItems as item}
+        <button type="button" onclick={() => store.setView(item.id)}
+          aria-current={store.activeView === item.id ? 'page' : undefined}
+          class="flex h-[30px] items-center gap-2.5 rounded-md border border-transparent px-2.5 text-left hover:bg-hover aria-[current=page]:border-line aria-[current=page]:bg-white aria-[current=page]:font-medium">
+          <Icon name={item.id === 'today' ? 'clock' : item.icon} size={14} />
+          {item.label}
+        </button>
+      {/each}
+    </nav>
+    <div class="mt-auto flex flex-col gap-2 border-t border-line px-2.5 pt-3">
+      <span class="text-xs text-ink-3">Local workspace</span>
+      <button type="button" class="button" onclick={openPalette} aria-keyshortcuts="Meta+K Control+K">Quick actions</button>
     </div>
   </aside>
 
-  <!-- Main Workspace -->
-  <main id="main-content" class="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">
-    <div class="mx-auto max-w-6xl">
+  <div class="min-w-0 flex-1">
+    <div class="flex h-14 items-center justify-between border-b border-line px-6">
+      <span class="text-xs text-ink-3">{navItems.find((item) => item.id === store.activeView)?.label}</span>
+      <button type="button" class="button primary" disabled={store.busy || !store.pendingTaskCount || store.reviewingReplan}
+        onclick={() => store.runAutoSchedule()}>Auto-schedule</button>
+    </div>
+    <main id="main-content" class="min-w-0 px-4 py-5 sm:px-6">
       {#if !store.workspace}
-        <p class="font-mono text-xs text-ink-3">Loading workspace…</p>
+        <p class="text-xs text-ink-3">Loading workspace…</p>
       {:else if store.activeView === 'today'}
         <TodayView />
       {:else if store.activeView === 'calendar'}
@@ -119,12 +137,35 @@
         <TasksView />
       {:else if store.activeView === 'routines'}
         <RoutinesView />
-      {:else if store.activeView === 'settings'}
+      {:else}
         <SettingsView />
       {/if}
-    </div>
-  </main>
+    </main>
+  </div>
 </div>
+
+<dialog bind:this={palette} onclose={() => paletteOpen = false} class="desktop-dialog fixed inset-0 m-auto w-[min(554px,calc(100%_-_2rem))] rounded-lg border border-line-strong bg-white p-5 shadow-xl" aria-labelledby="quick-actions-title">
+  <div class="flex items-center justify-between">
+    <h2 id="quick-actions-title" class="page-title">Quick actions</h2>
+    <button type="button" class="button text-xs" onclick={() => palette.close()}>Close</button>
+  </div>
+  <form onsubmit={(event) => { event.preventDefault(); runCommand(commands.find((item) => !item.disabled)); }}>
+    <label for="quick-search" class="sr-only">Search commands or tasks</label>
+    <input id="quick-search" bind:this={search} bind:value={query} placeholder="Search commands or tasks…" class="my-3 h-9 w-full rounded-md border border-line-strong px-3" />
+  </form>
+  <ul class="max-h-[45vh] overflow-auto">
+    {#if paletteOpen}
+    {#each commands as item}
+      <li class="border-t border-line">
+        <button type="button" disabled={item.disabled} onclick={() => runCommand(item)} class="w-full px-3 py-3 text-left hover:bg-muted disabled:text-ink-3">{item.title}</button>
+      </li>
+    {:else}
+      <li class="px-3 py-3 text-ink-3">No matches</li>
+    {/each}
+    {/if}
+  </ul>
+  <p class="mt-3 border-t border-line pt-3 text-xs text-ink-3">⌘K / Ctrl+K · Enter to run first match · Esc to close</p>
+</dialog>
 
 <!-- Live region toast -->
 {#if store.notice}

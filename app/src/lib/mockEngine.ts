@@ -751,7 +751,7 @@ function loadState(): WorkspaceState {
   } catch {
     // ignore storage errors
   }
-  const initial = buildSampleWorkspace({ onboarded: false });
+  const initial = buildEmptyWorkspace();
   saveState(initial);
   return initial;
 }

@@ -1,207 +1,105 @@
 <script lang="ts">
   // SPDX-License-Identifier: AGPL-3.0-only
-  import { styleForActivity } from '../lib/mockEngine';
+  import { circadianAlertness } from '../lib/mockEngine';
   import { store } from '../lib/store.svelte';
-  import {
-    DAY_MIN,
-    DAY_NAMES,
-    dayOf,
-    formatClock,
-    formatRange,
-    minuteOfDay,
-  } from '../lib/time';
-  import type { ScheduledBlock } from '../lib/types';
-  import Icon from '../components/Icon.svelte';
+  import { DAY_MIN, DAY_NAMES, dayOf, formatClock, formatRange, minuteOfDay } from '../lib/time';
 
   const ws = $derived(store.workspace);
-
-  let mode = $state<'24h' | 'waking'>('24h');
-
-  const startHour = $derived(mode === '24h' ? 0 : 6);
-  const endHour = $derived(mode === '24h' ? 24 : 23);
-  const totalHours = $derived(endHour - startHour);
-  const hourHeight = $derived(mode === '24h' ? 40 : 52);
-  const gridHeight = $derived(totalHours * hourHeight);
-
-  const hours = $derived(
-    Array.from({ length: totalHours }, (_, i) => startHour + i),
-  );
-
-  const blocksByDay = $derived.by(() => {
-    const map: ScheduledBlock[][] = Array.from({ length: 7 }, () => []);
-    for (const block of ws?.schedule ?? []) {
-      const d = dayOf(block.start);
-      if (d >= 0 && d < 7) map[d].push(block);
-    }
-    return map;
-  });
-
-  function blockTop(min: number): number {
-    const m = minuteOfDay(min);
-    return ((m - startHour * 60) / 60) * hourHeight;
+  let mode = $state<'24h' | 'waking'>('waking');
+  const start = $derived(mode === 'waking' ? 360 : 0);
+  const end = $derived(mode === 'waking' ? 1410 : DAY_MIN);
+  const hours = $derived(Array.from({length: Math.ceil((end-start)/60)}, (_, i) => start+i*60));
+  const now = $derived(ws?.settings.current_time ?? 0);
+  const today = $derived(dayOf(now));
+  const nowMinute = $derived(minuteOfDay(now));
+  const categories = [
+    ['Task','task'], ['Sleep','sleep'], ['Meal','meal'], ['Recovery','recovery'],
+    ['Discretionary','free'], ['Fixed meeting','fixed'],
+  ];
+  const activity = {Task:'task',Sleep:'sleep',Meal:'meal',Recovery:'recovery',Routine:'recovery',Discretionary:'free',Meeting:'fixed',Blocked:'fixed'};
+  function y(minute: number) {
+    const expanded = mode === 'waking' ? 44 * Math.min(3, Math.max(0, (minute-660)/60)) : 0;
+    return (minute-start)/60 * 28 + expanded;
   }
-
-  function blockHeight(start: number, end: number): number {
-    const clampedStart = Math.max(startHour * 60, minuteOfDay(start));
-    const endMod = end % DAY_MIN === 0 && end > start ? DAY_MIN : minuteOfDay(end);
-    const clampedEnd = Math.min(endHour * 60, endMod);
-    return Math.max(18, ((clampedEnd - clampedStart) / 60) * hourHeight);
-  }
-
-  function isVisible(block: ScheduledBlock): boolean {
-    const s = minuteOfDay(block.start);
-    const e = block.end % DAY_MIN === 0 && block.end > block.start ? DAY_MIN : minuteOfDay(block.end);
-    return e > startHour * 60 && s < endHour * 60;
-  }
-
-  const currentDay = $derived(ws ? dayOf(ws.settings.current_time) : 0);
-  const currentTimeTop = $derived(
-    ws ? ((minuteOfDay(ws.settings.current_time) - startHour * 60) / 60) * hourHeight : -1,
-  );
+  const daySegments = $derived(DAY_NAMES.map((_, day) => {
+    const origin = day*DAY_MIN;
+    return (ws?.schedule ?? []).flatMap(block => {
+      const from = Math.max(0, block.start-origin), to = Math.min(DAY_MIN, block.end-origin);
+      return to > from ? [{block,from,to}] : [];
+    });
+  }));
 </script>
 
 {#if ws}
-  <div class="space-y-4">
-    <!-- Header -->
-    <div class="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
-      <div>
-        <p class="font-mono text-xs uppercase tracking-[0.14em] text-ink-3">
-          7-Day Holistic Horizon
-        </p>
-        <h1 class="mt-1 font-serif text-3xl font-medium tracking-tight text-ink">
-          Calendar
-        </h1>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2.5">
-        <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="group" aria-label="Calendar hours range">
-          <button
-            type="button"
-            onclick={() => (mode = '24h')}
-            class="rounded-md px-3 py-1.5 text-xs font-medium {mode === '24h'
-              ? 'bg-ink text-surface'
-              : 'text-ink-2 hover:text-ink'}"
-          >
-            24h Holistic
-          </button>
-          <button
-            type="button"
-            onclick={() => (mode = 'waking')}
-            class="rounded-md px-3 py-1.5 text-xs font-medium {mode === 'waking'
-              ? 'bg-ink text-surface'
-              : 'text-ink-2 hover:text-ink'}"
-          >
-            Waking (06–23)
-          </button>
-        </div>
-
-        <button
-          type="button"
-          disabled={store.busy}
-          onclick={() => store.runAutoSchedule()}
-          class="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-muted disabled:opacity-50"
-        >
-          <Icon name="refresh" size={14} />
-          Re-Schedule
-        </button>
-      </div>
+  <h1 class="page-title">Calendar</h1>
+  <p class="mt-1 text-xs text-ink-3">{mode === 'waking' ? 'Local time · 06:00–23:30 · 11:00–14:00 expanded' : 'Local time · 24-hour view'}</p>
+  <div class="my-4 flex flex-wrap items-center justify-between gap-3">
+    <ul class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3" aria-label="Calendar categories">
+      {#each categories as [label,kind]}
+        <li class="flex items-center gap-1.5"><span class="calendar-tone size-2 rounded-xs border" data-kind={kind}></span>{label}</li>
+      {/each}
+    </ul>
+    <div class="flex gap-1.5" role="group" aria-label="Calendar hours range">
+      <button class="button" type="button" aria-pressed={mode === '24h'} onclick={() => mode = '24h'}>24 h</button>
+      <button class="button" type="button" aria-pressed={mode === 'waking'} onclick={() => mode = 'waking'} aria-label="Waking (06–23)">Waking</button>
     </div>
-
-    <!-- Scrollable 7-day grid -->
-    <div class="overflow-x-auto rounded-xl border border-line bg-surface">
-      <div class="min-w-[820px]">
-        <!-- Day headers -->
-        <div class="grid grid-cols-[56px_repeat(7,minmax(0,1fr))] border-b border-line bg-canvas/70">
-          <div class="px-2 py-2.5 font-mono text-[11px] text-ink-3">Time</div>
-          {#each DAY_NAMES as dayName, dayIdx}
-            <div
-              class="border-l border-line px-2.5 py-2.5 text-center font-mono text-xs font-semibold {dayIdx ===
-              currentDay
-                ? 'bg-accent-soft text-accent'
-                : 'text-ink'}"
-            >
-              {dayName}
+  </div>
+  <div class="overflow-x-auto border border-line">
+    <div class="min-w-[840px]">
+      <div class="calendar-grid border-b border-line text-xs">
+        <span></span>
+        {#each DAY_NAMES as name, day}
+          <span class="border-l border-line px-2 py-1.5" class:bg-muted={day === today}>{name}</span>
+        {/each}
+      </div>
+      {#if mode === 'waking'}
+        <div class="calendar-grid calendar-tone border-b border-line text-xs" data-kind="sleep">
+          <span class="px-2 py-1">Sleep</span>
+          {#each daySegments as segments}
+            {@const overnight = segments.filter(({block,from,to}) => block.kind === 'Sleep' && (from < start || to > end))}
+            <div class="min-w-0 border-l border-line px-2 py-1">
+              {#each overnight as {block} (block.id)}
+                <button type="button" class="block truncate hover:underline" onclick={() => store.inspectBlock(block)}>{formatRange(block.start,block.end)}</button>
+              {:else}
+                <span aria-label="No sleep scheduled">—</span>
+              {/each}
             </div>
           {/each}
         </div>
-
-        <!-- Time body -->
-        <div class="grid grid-cols-[56px_repeat(7,minmax(0,1fr))]">
-          <!-- Hour rail -->
-          <div class="relative border-r border-line bg-canvas/40" style:height={`${gridHeight}px`}>
-            {#each hours as hr, idx}
-              <div
-                class="absolute right-2 -translate-y-1/2 font-mono text-[11px] text-ink-3 tabular-nums"
-                style:top={`${idx * hourHeight + 10}px`}
-              >
-                {formatClock(hr * 60)}
-              </div>
+      {/if}
+      <div class="calendar-grid">
+        <div class="relative" style:height={y(end)+'px'}>
+          {#each hours as hour}
+            <div class="absolute inset-x-0 border-t border-line pl-2 pt-px text-xs text-ink-3" style:top={y(hour)+'px'}>{formatClock(hour)}</div>
+            <div class="absolute right-0 w-[3px] bg-ink" aria-hidden="true" title="Estimated circadian alertness"
+              style:top={y(hour)+'px'} style:height={y(Math.min(hour+60,end))-y(hour)+'px'}
+              style:opacity={circadianAlertness(ws.settings.chronotype, hour)}></div>
+          {/each}
+          {#if nowMinute >= start && nowMinute < end}
+            <span class="absolute right-1 z-10 -translate-y-1/2 rounded-sm bg-danger px-1 text-xs text-white" style:top={y(nowMinute)+'px'}>{formatClock(nowMinute)}</span>
+          {/if}
+        </div>
+        {#each DAY_NAMES as name, day}
+          <div class="relative border-l border-line" aria-label={name+' schedule'} style:height={y(end)+'px'}>
+            {#each hours as hour}<div class="pointer-events-none absolute inset-x-0 border-t border-line" style:top={y(hour)+'px'}></div>{/each}
+            {#if day === today && nowMinute >= start && nowMinute < end}
+              <div class="pointer-events-none absolute inset-x-0 border-t border-danger" style:top={y(nowMinute)+'px'}></div>
+            {/if}
+            {#each daySegments[day].filter(({from,to,block}) => to > start && from < end && !(mode === 'waking' && block.kind === 'Sleep' && (from < start || to > end))) as {block,from,to} (block.id)}
+              {@const top = y(Math.max(start,from))}
+              {@const height = y(Math.min(end,to))-top}
+              <button type="button" data-kind={activity[block.kind]}
+                class="calendar-tone absolute inset-x-[3px] overflow-hidden rounded-md border px-1.5 text-left text-xs leading-[14px] hover:z-10 focus:z-10"
+                class:border-dashed={block.protection === 'Flexible' || block.protection === 'Discretionary'}
+                style:top={top+'px'} style:height={height+'px'}
+                aria-label={block.title+' · '+formatRange(block.start,block.end)} title={block.title+' · '+formatRange(block.start,block.end)}
+                onclick={() => store.inspectBlock(block)}>
+                <span class="block truncate">{block.title}</span>
+                {#if height >= 32}<span class="block truncate">{formatRange(block.start,block.end)}</span>{/if}
+              </button>
             {/each}
           </div>
-
-          <!-- 7 Day columns -->
-          {#each DAY_NAMES as dayName, dayIdx}
-            <div
-              class="relative border-l border-line first:border-l-0"
-              style:height={`${gridHeight}px`}
-              aria-label={`${dayName} schedule`}
-            >
-              <!-- Hour guide lines -->
-              {#each hours as _, idx}
-                <div
-                  class="pointer-events-none absolute inset-x-0 border-t border-line/60"
-                  style:top={`${idx * hourHeight}px`}
-                ></div>
-              {/each}
-
-              <!-- Current time line -->
-              {#if dayIdx === currentDay && currentTimeTop >= 0 && currentTimeTop <= gridHeight}
-                <div
-                  class="pointer-events-none absolute inset-x-0 z-20 border-t-2 border-danger"
-                  style:top={`${currentTimeTop}px`}
-                  aria-hidden="true"
-                ></div>
-              {/if}
-
-              <!-- Blocks -->
-              {#each blocksByDay[dayIdx].filter(isVisible) as block (block.id)}
-                {@const proj =
-                  block.project_id != null
-                    ? store.projectsById.get(block.project_id)
-                    : undefined}
-                {@const st = styleForActivity(block.kind, proj?.color)}
-                {@const top = Math.max(0, blockTop(block.start))}
-                {@const height = blockHeight(block.start, block.end)}
-                <button
-                  type="button"
-                  onclick={() => store.inspectBlock(block)}
-                  class="absolute inset-x-1 z-10 overflow-hidden rounded-md border px-1.5 py-1 text-left hover:z-30 hover:shadow-md {block.kind ===
-                  'Blocked'
-                    ? 'blocked-hatch'
-                    : ''}"
-                  style:top={`${top}px`}
-                  style:height={`${height}px`}
-                  style:background-color={block.kind === 'Blocked' ? undefined : st.bg}
-                  style:border-color={st.border}
-                  style:border-left-width="3px"
-                  style:color={st.text}
-                >
-                  <p class="truncate text-[11px] font-semibold leading-tight">
-                    {block.title}
-                  </p>
-                  {#if height >= 32}
-                    <p class="mt-0.5 truncate font-mono text-[10px] opacity-85 tabular-nums">
-                      {formatRange(block.start, block.end)}
-                    </p>
-                  {/if}
-                  <span class="sr-only">
-                    {height < 32 ? ` ${formatRange(block.start, block.end)}` : ''} ({block.kind}, {dayName})
-                  </span>
-                </button>
-              {/each}
-            </div>
-          {/each}
-        </div>
+        {/each}
       </div>
     </div>
   </div>

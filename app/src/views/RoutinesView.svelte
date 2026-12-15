@@ -106,19 +106,19 @@
   <div class="space-y-6">
     <!-- Header -->
     <div class="border-b border-line pb-4">
-      <p class="font-mono text-xs uppercase tracking-[0.14em] text-ink-3">
+      <p class="font-mono text-xs text-ink-3">
         {ws.recurrences.length} recurring · {ws.study_plans.length} study plans
       </p>
-      <h1 class="mt-1 font-serif text-3xl font-medium tracking-tight text-ink">
+      <h1 class="page-title">
         Routines &amp; Study Plans
       </h1>
     </div>
 
     <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
       <!-- Recurring Activities -->
-      <section aria-labelledby="rec-heading" class="space-y-4 rounded-xl border border-line bg-surface p-5">
+      <section aria-labelledby="rec-heading" class="space-y-4 border-t border-line pt-4">
         <div class="flex items-center justify-between">
-          <h2 id="rec-heading" class="font-serif text-xl font-medium text-ink">
+          <h2 id="rec-heading" class="section-title">
             Recurring Activities
           </h2>
           <Icon name="repeat" size={18} class="text-ink-3" />
@@ -146,7 +146,7 @@
         </ul>
 
         <form onsubmit={addRecurrence} class="space-y-3 border-t border-line pt-4">
-          <p class="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-ink-3">
+          <p class="font-mono text-xs font-semibold text-ink-3">
             Add Recurring Activity
           </p>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -269,7 +269,7 @@
             <button
               type="submit"
               disabled={store.busy}
-              class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              class="button primary"
             >
               Add Routine
             </button>
@@ -278,9 +278,9 @@
       </section>
 
       <!-- Spaced-Repetition Study Plans -->
-      <section aria-labelledby="study-heading" class="space-y-4 rounded-xl border border-line bg-surface p-5">
+      <section aria-labelledby="study-heading" class="space-y-4 border-t border-line pt-4">
         <div class="flex items-center justify-between">
-          <h2 id="study-heading" class="font-serif text-xl font-medium text-ink">
+          <h2 id="study-heading" class="section-title">
             Spaced-Repetition Study Plans
           </h2>
           <Icon name="book" size={18} class="text-ink-3" />
@@ -316,7 +316,7 @@
         {/if}
 
         <form onsubmit={addStudyPlan} class="space-y-3 border-t border-line pt-4">
-          <p class="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-ink-3">
+          <p class="font-mono text-xs font-semibold text-ink-3">
             Build Study Plan
           </p>
 
@@ -423,7 +423,7 @@
             <button
               type="submit"
               disabled={store.busy}
-              class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              class="button primary"
             >
               Create Study Plan
             </button>
