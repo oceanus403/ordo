@@ -1,597 +1,508 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Executed by openpencil eval (Figma plugin API).
-const P = {
-  canvas:'#FAFAF9', rail:'#F4F3F0', paper:'#FFFFFF', line:'#E7E5E0',
-  ink:'#18181B', muted:'#52525B', quiet:'#64646C', primary:'#1E3A5F', select:'#E7EDF4',
-  sleep:'#4A6FA5', sleepBg:'#E9EFF8', meal:'#B87D3B', mealBg:'#F8EDDC',
-  recovery:'#4D7C5F', recoveryBg:'#E6EFE8', leisure:'#A86454', leisureBg:'#F5E9E5',
-  risk:'#B91C1C', riskBg:'#FAEAE8', fixed:'#67656B', fixedBg:'#EDECEF', committed:'#DCE6F3',
+const color = {
+  white:'#FFFFFF', inset:'#F6F5F4', rule:'#EAEAE8', border:'#E2E2DF', ink:'#111111',
+  secondary:'#6B6B6B', muted:'#9B9B9B', action:'#18181B', red:'#DC2626',
+  task:'#EBF3FE', taskInk:'#1D4ED8', sleep:'#EEF2F6', sleepInk:'#334155',
+  meal:'#FDF3E3', mealInk:'#9A5B13', recovery:'#ECF6EE', recoveryInk:'#2E6F40',
+  free:'#FAF0EC', freeInk:'#9A4A35', fixed:'#F3F3F1', fixedInk:'#404040',
 };
-const font = (family, style='Regular') => ({family, style});
-const sans = font('Liberation Sans'), bold = font('Liberation Sans','Bold');
-for (const f of [sans,bold]) await figma.loadFontAsync(f);
-const studio = figma.variables.createVariableCollection('Ordo / Light');
-function rgb(hex) {
-  const n = Number.parseInt(hex.slice(1),16);
-  return {r:(n>>16)/255,g:((n>>8)&255)/255,b:(n&255)/255};
+const font = style => ({family:'Inter',style});
+for (const weight of ['Regular','Medium','SemiBold']) await figma.loadFontAsync(font(weight));
+const scale = { title:[22,'SemiBold',28], section:[14,'SemiBold',19], body:[13,'Regular',17], row:[13,'Medium',17], meta:[12,'Regular',15] };
+const styles = {};
+for (const [name,[size,weight,leading]] of Object.entries(scale)) {
+  const s=figma.createTextStyle();
+  s.name='Ordo / '+name; s.fontName=font(weight); s.fontSize=size;
+  s.lineHeight={unit:'PIXELS',value:leading};
+  if(name==='title') s.letterSpacing={unit:'PIXELS',value:-.55};
+  styles[name]=s;
 }
-const swatches = Object.fromEntries(Object.entries(P).map(([key, hex]) => {
-  const token = figma.variables.createVariable(key, studio, 'COLOR');
-  token.setValueForMode(studio.defaultModeId, rgb(hex));
-  return [key, token];
-}));
-const paint = (key, opacity=1) => figma.variables.setBoundVariableForPaint(
-  {type:'SOLID', color:rgb(P[key]), opacity}, 'color', swatches[key],
-);
-const specs = {
-  hero:[62,bold], title:[40,bold], section:[24,bold], sub:[17,bold], body:[15,sans],
-  strong:[15,bold], detail:[13,sans], label:[12,bold], micro:[12,sans], clock:[15,sans],
-  number:[32,sans], brand:[30,bold],
-};
-const styles = Object.fromEntries(Object.entries(specs).map(([name,[fontSize,fontName]]) => {
-  const s = figma.createTextStyle();
-  s.name = 'Ordo / ' + name;
-  s.fontName = fontName;
-  s.fontSize = fontSize;
-  s.lineHeight = {unit:'PIXELS', value:Math.round(fontSize*1.13)};
-  if (name==='title'||name==='hero') s.letterSpacing={unit:'PIXELS',value:name==='hero'?-1.8:-1};
-  return [name,s];
-}));
-const first = figma.currentPage;
+const rgb = hex => ({r:parseInt(hex.slice(1,3),16)/255,g:parseInt(hex.slice(3,5),16)/255,b:parseInt(hex.slice(5,7),16)/255});
+const palette=figma.variables.createVariableCollection('Ordo light');
+const tokens={};
+for(const [name,hex] of Object.entries(color)){
+  const v=figma.variables.createVariable(name,palette,'COLOR'); v.setValueForMode(palette.defaultModeId,rgb(hex)); tokens[name]=v;
+}
+const paint=(key,opacity=1)=>figma.variables.setBoundVariableForPaint({type:'SOLID',color:rgb(color[key]),opacity},'color',tokens[key]);
 let page, root;
-function sheet(name) { page=figma.createPage(); page.name=name; }
-function frame(parent,name,x,y,w,h,fill=null) {
-  const n=figma.createFrame(); parent.appendChild(n); n.name=name;
-  n.x=x; n.y=y; n.resize(w,h); n.fills=fill?[paint(fill)]:[]; n.clipsContent=false;
-  return n;
+const controls=new Map();
+const initial=figma.currentPage;
+function attach(p,n,name,x,y,w,h){
+  p.appendChild(n); n.name=name; n.resize(w,h); n.x=x; n.y=y; return n;
 }
-function screen(name,index=0) { root=frame(page,name,index*1504,0,1440,900,'canvas'); root.clipsContent=true; }
-function rect(parent,name,x,y,w,h,fill,stroke=null,r=0,opacity=1) {
-  const n=figma.createRectangle(); parent.appendChild(n); n.name=name; n.x=x; n.y=y; n.resize(w,h);
-  n.fills=fill?[paint(fill,opacity)]:[]; n.strokes=stroke?[paint(stroke)]:[]; n.strokeAlign='INSIDE'; n.cornerRadius=r;
-  return n;
+function box(p,name,x,y,w,h,fill=null,stroke=null,radius=0){
+  const n=attach(p,figma.createRectangle(),name,x,y,w,h);
+  n.fills=fill?[paint(fill)]:[]; n.strokes=stroke?[paint(stroke)]:[]; n.strokeAlign='INSIDE'; n.cornerRadius=radius; return n;
 }
-function tx(parent,value,x,y,style='body',color='ink') {
-  const n=figma.createText(); parent.appendChild(n); n.name=value;
-  const [fontSize,fontName]=specs[style]; n.fontName=fontName; n.fontSize=fontSize;
-  n.characters=value; n.textStyleId=styles[style].id; n.textAutoResize='WIDTH_AND_HEIGHT'; n.x=x; n.y=y; n.fills=[paint(color)];
-  return n;
+function frame(p,name,x,y,w,h,fill=null){
+  const n=attach(p,figma.createFrame(),name,x,y,w,h); n.fills=fill?[paint(fill)]:[]; n.clipsContent=false; return n;
 }
-const hline=(p,x,y,w,c='line')=>rect(p,'Horizontal rule',x,y,w,1,c);
-const vline=(p,x,y,h,c='line')=>rect(p,'Vertical rule',x,y,1,h,c);
-const label=(p,s,x,y)=>tx(p,s,x,y,'label','muted');
-const detail=(p,s,x,y)=>tx(p,s,x,y,'detail','muted');
-function right(p,s,x,y,style='micro',color='muted') {
-  const n=tx(p,s,x,y,style,color); n.x=x-n.width; return n;
+function text(p,s,x,y,kind='body',ink='ink',align='left'){
+  const n=figma.createText(); p.appendChild(n); n.name=s;
+  const [size,weight]=scale[kind]; n.fontName=font(weight); n.fontSize=size;
+  n.characters=s; n.textStyleId=styles[kind].id; n.textAutoResize='WIDTH_AND_HEIGHT'; n.fills=[paint(ink)];
+  n.x=x-(align==='right'?n.width:align==='center'?n.width/2:0); n.y=y; return n;
 }
-function rule(p,name,x1,y1,x2,y2,ink='muted') {
-  const n=rect(p,name,0,0,Math.hypot(x2-x1,y2-y1),1.4,ink);
+const meta=(p,s,x,y,align='left')=>text(p,s,x,y,'meta','secondary',align);
+const line=(p,x,y,w,ink='rule')=>box(p,'Divider',x,y,w,1,ink);
+const vert=(p,x,y,h,ink='rule')=>box(p,'Vertical divider',x,y,1,h,ink);
+function segment(p,x1,y1,x2,y2,ink='secondary'){
+  const n=box(p,'Vector stroke',0,0,Math.hypot(x2-x1,y2-y1),1.2,ink);
   n.rotation=-Math.atan2(y2-y1,x2-x1)*180/Math.PI; n.x=x1; n.y=y1;
 }
-function tick(p,x,y,ink) {
-  rule(p,'Check mark',x,y+4,x+3,y+7,ink); rule(p,'Check mark',x+3,y+7,x+9,y,ink);
+function check(p,x,y,done=false,radio=false){
+  box(p,radio?'Choice outline':'Completion outline',x,y,14,14,done&&!radio?'action':'white','secondary',radio?7:3);
+  if(!done)return;
+  if(radio)box(p,'Selected center',x+4,y+4,6,6,'action',null,3);
+  else {segment(p,x+3,y+7,x+6,y+10,'white'); segment(p,x+6,y+10,x+11,y+4,'white');}
 }
-function keycap(p,s,x,y,w=28) {
-  rect(p,'Shortcut '+s,x,y,w,24,'paper','quiet',4);
-  if(s==='⌘K'||s==='⌘↵') {
-    rect(p,'Command symbol',x+9,y+8,8,8,null,'ink',1);
-    for(const dx of [5,16]) for(const dy of [4,15]) rect(p,'Command loop',x+dx,y+dy,5,5,null,'ink',2);
-  }
-  if(s==='⌘↵') {
-    rule(p,'Return key',x+35,y+7,x+35,y+14); rule(p,'Return key',x+35,y+14,x+25,y+14);
-    rule(p,'Return arrow',x+25,y+14,x+29,y+10); rule(p,'Return arrow',x+25,y+14,x+29,y+18);
-  } else if(s==='⇧A') {
-    rule(p,'Shift arrow',x+11,y+17,x+11,y+7); rule(p,'Shift arrow',x+6,y+12,x+11,y+7); rule(p,'Shift arrow',x+11,y+7,x+16,y+12);
-    tx(p,'A',x+22,y+5,'label');
+function button(p,s,x,y,w,mode='outline',master=false){
+  const key=[s,w,mode].join('|');
+  const name='Action: '+s;
+  if(!master&&controls.has(key))return attach(p,controls.get(key).createInstance(),name,x,y,w,30);
+  const n=master?attach(p,figma.createComponent(),name,x,y,w,30):frame(p,name,x,y,w,30);
+  if(master){ n.fills=[]; controls.set(key,n); }
+  box(n,'Button surface',0,0,w,30,mode==='primary'?'action':mode==='outline'?'white':'inset',mode==='primary'?null:'border',6);
+  text(n,s,w/2,6,'row',mode==='primary'?'white':mode==='disabled'?'secondary':'ink','center');
+  return n;
+}
+function field(p,label,value,x,y,w,dropdown=false){
+  meta(p,label,x,y); box(p,label+' field',x,y+20,w,30,'white','border',6);
+  text(p,value,x+10,y+26);
+  if(dropdown){segment(p,x+w-20,y+32,x+w-16,y+36); segment(p,x+w-16,y+36,x+w-12,y+32);}
+}
+function switchAt(p,x,y,on=true){
+  box(p,'Switch track',x,y-2,34,24,on?'action':'inset','border',12);
+  box(p,'Thumb',x+(on?16:2),y+1,18,18,'white',on?null:'border',9);
+}
+function icon(p,name,x,y){
+  const s=(a,b,c,d)=>segment(p,x+a,y+b,x+c,y+d);
+  if(name==='Today'){
+    box(p,'Clock face',x,y,14,14,null,'secondary',7); s(7,3,7,7); s(7,7,10,8);
+  } else if(name==='Calendar'){
+    box(p,'Calendar outline',x,y+1,14,12,null,'secondary',2); s(1,5,13,5); s(4,0,4,4); s(10,0,10,4);
+  } else if(name==='Tasks'){
+    box(p,'Task outline',x+1,y+1,12,12,null,'secondary',3); s(4,7,6,9); s(6,9,10,5);
+  } else if(name==='Routines'){
+    s(2,5,2,3); s(2,3,12,3); s(12,3,9,0); s(12,3,9,6); s(12,9,12,11); s(12,11,2,11); s(2,11,5,8); s(2,11,5,14);
   } else {
-    const t=tx(p,s==='⌘K'?'K':s,x,y+5,'label'); t.x=s==='⌘K'?x+25:x+(w-t.width)/2;
+    for(const [dy,dx] of [[3,4],[7,9],[11,6]]){s(0,dy,14,dy); box(p,'Slider',x+dx-1,y+dy-2,3,5,'inset','secondary',1);}
   }
 }
-const components=new Map();
-function btn(p,s,x,y,w=120,mode='normal',master=false) {
-  const key=s+'|'+mode+'|'+w;
-  if (!master && components.has(key)) {
-    const n=components.get(key).createInstance(); p.appendChild(n); n.x=x; n.y=y; return n;
-  }
-  const n=master?figma.createComponent():frame(p,'Action / '+s,x,y,w,36);
-  if (master) { p.appendChild(n); n.name='Action / '+s; n.x=x; n.y=y; n.resize(w,36); n.fills=[]; components.set(key,n); }
-  rect(n,'Action surface',0,0,w,36,mode==='primary'?'primary':mode==='selected'?'select':mode==='disabled'?'rail':'paper',mode==='primary'?null:'line',4);
-  const t=tx(n,s,12,9,'strong',mode==='primary'?'paper':mode==='disabled'?'quiet':'primary'); t.x=Math.round((w-t.width)/2);
-  return n;
-}
-function shortcut(p,s,k,x,y,w,mode='normal',master=false) {
-  const n=btn(p,s,x,y,w,mode,master);
-  if(n.type!=='INSTANCE') { n.children[1].x=10; keycap(n,k,w-47,6,40); }
-  return n;
-}
-function badge(p,s,x,y,kind='primary',w=82) {
-  const fills={primary:'select',sleep:'sleepBg',meal:'mealBg',recovery:'recoveryBg',leisure:'leisureBg',risk:'riskBg',fixed:'fixedBg'};
-  rect(p,s+' tag',x,y,w,24,fills[kind],null,4); tx(p,s,x+8,y+5,'label',kind==='risk'?'risk':'ink');
-}
-function card(p,name,x,y,w,h,fill='paper') { const n=frame(p,name,x,y,w,h); rect(n,'Panel surface',0,0,w,h,fill,'line',8); return n; }
-function field(p,title,value,x,y,w=300,select=false) {
-  label(p,title,x,y); rect(p,title+' input',x,y+21,w,40,'paper','line',4); tx(p,value,x+12,y+33,'body');
-  if(select) {
-    const cx=x+w-20;
-    rule(p,'Chevron',cx-5,y+38,cx,y+43); rule(p,'Chevron',cx,y+43,cx+5,y+38);
-  }
-}
-function check(p,x,y,selected=false) {
-  const n=frame(p,'Checkbox target',x-4,y-4,24,24);
-  rect(n,'Indicator surface',4,4,16,16,selected?'primary':'paper',selected?'primary':'quiet',4);
-  if(selected) tick(n,7,8,'paper');
-}
-function toggle(p,x,y,on=true) {
-  rect(p,on?'Toggle on':'Toggle off',x,y,42,24,on?'primary':'line',null,12);
-  rect(p,'Indicator surface',x+(on?20:4),y+4,16,16,'paper',null,8);
-}
-const nav = [['Today','01'],['Calendar','02'],['Tasks & projects','03'],['Routines & study','04'],['Settings','05']];
-function chrome(active,path=null,disabled=false) {
-  const r=frame(root,'Workspace navigation',0,0,220,900,'rail');
-  vline(r,219,0,900); tx(r,'ordo',24,27,'brand','primary');
-  tx(r,'PERSONAL WORKSPACE',24,86,'label','muted'); hline(r,24,111,172);
-  nav.forEach(([name,number],i)=>{
-    const y=127+i*45;
-    if(name===active){ rect(r,'Selected destination',12,y,196,36,'select',null,4); rect(r,'Selection marker',12,y+8,2,20,'primary'); }
-    tx(r,number,24,y+11,'micro',name===active?'primary':'quiet');
-    tx(r,name,56,y+9,name===active?'strong':'body',name===active?'primary':'ink');
+function sheet(name){page=figma.createPage(); page.name=name;}
+function screen(name,index=0){root=frame(page,name,index*1504,0,1440,900,'white'); root.clipsContent=true;}
+function chrome(active,disabled=false){
+  box(root,'Navigation rail',0,0,220,900,'inset'); vert(root,219,0,900);
+  text(root,'Ordo',20,22,'section');
+  ['Today','Calendar','Tasks','Routines','Settings'].forEach((s,i)=>{
+    const y=66+i*34;
+    if(s===active) box(root,'Current destination',10,y,200,30,'white','rule',6);
+    icon(root,s,21,y+8); text(root,s,45,y+6,s===active?'row':'body');
   });
-  hline(r,24,792,172); tx(r,'●  On this device',24,811,'detail','muted');
-  shortcut(r,'Quick actions','⌘K',24,840,172);
-  hline(root,220,63,1220);
-  label(root,path??active,252,25); right(root,'WEEK 41  /  5–11 OCT',1218,25);
-  if(disabled) btn(root,'Auto-schedule',1232,14,180,'disabled');
-  else shortcut(root,'Auto-schedule','⇧A',1232,14,180,'primary');
+  line(root,20,812,180); meta(root,'Local workspace',20,830);
+  button(root,'Quick actions',20,851,180);
+  line(root,220,55,1220); meta(root,active,244,20);
+  button(root,'Auto-schedule',1280,12,136,disabled?'disabled':'primary');
 }
-function heading(title,sub,x=252,y=91) { tx(root,title,x,y,'title'); detail(root,sub,x,y+57); }
-function callout(p,title,copy,x,y,w,kind='select') {
-  const b=card(p,title,x,y,w,80,kind); tx(b,title,16,14,'strong'); detail(b,copy,16,44); return b;
+function heading(s,context){
+  text(root,s,244,78,'title');
+  if(context) meta(root,context,244,112);
 }
-function drawer(title,sub,x=1000) {
-  const d=frame(root,title+' drawer',x,64,1440-x,836,'paper');
-  vline(d,0,0,836); tx(d,title,28,25,'section'); detail(d,sub,28,63); btn(d,'Close',355,19,60);
-  hline(d,0,97,1440-x); return d;
+function drawer(s,context){
+  const d=frame(root,s+' panel',1000,56,440,844,'white');
+  vert(d,0,0,844); text(d,s,24,22,'title'); meta(d,context,24,58);
+  button(d,'Close',352,21,64); line(d,0,86,440); return d;
 }
-const categories = [
-  ['Task','primary','select'],['Sleep','sleep','sleepBg'],['Meal','meal','mealBg'],
-  ['Recovery','recovery','recoveryBg'],['Discretionary','leisure','leisureBg'],['Fixed meeting','fixed','fixedBg'],
+const categories=[
+  ['Task','task','taskInk'],['Sleep','sleep','sleepInk'],['Meal','meal','mealInk'],
+  ['Recovery','recovery','recoveryInk'],['Discretionary','free','freeInk'],['Fixed meeting','fixed','fixedInk'],
 ];
-function key(p,x,y,compact=false) {
-  let off=0;
-  for(const [name,ink] of categories){
-    rect(p,name+' key',x+off,y+4,7,7,ink,null,2);
-    const text=tx(p,name,x+off+11,y,compact?'micro':'detail','muted');
-    off+=text.width+(compact?19:28);
-  }
+function dot(p,x,y,ink='secondary'){box(p,'Status dot',x,y,6,6,ink,null,3);}
+function range(p,x,y,w,low,estimate,high,max=120){
+  box(p,'Estimate scale',x,y,w,2,'rule');
+  box(p,'Optimistic to pessimistic interval',x+w*low/max,y,w*(high-low)/max,2,'muted');
+  box(p,'Expected duration',x+w*estimate/max-1,y-2,2,6,'action');
 }
-function block(p,title,sub,x,y,w,h,category=0,focused=false,flexible=false) {
-  const [,ink,bg]=categories[category];
-  const surface=rect(p,title+' block',x,y,w,h,bg,focused?'primary':flexible?ink:null,3);
-  if(flexible) surface.dashPattern=[4,3];
-  rect(p,title+' category edge',x,y,3,h,ink);
-  if(h>=16) tx(p,title,x+7,y+(h<23?2:4),'label');
-  else {
-    const t=tx(p,title,x+7,y+h+3,'micro','muted');
-    rule(p,'Short block label leader',x+2,y+h,x+2,t.y+9,ink);
-  }
-  if(sub && h>=36) tx(p,sub,x+7,y+20,'micro','muted');
+function block(p,s,x,y,w,h,cat,flexible=false,selected=false){
+  const [name,fill,ink]=categories[cat];
+  const n=box(p,s+' block',x,y,w,h,fill,null,6);
+  const tone=(a,b)=>Object.fromEntries(Object.keys(a).map(k=>[k,(a[k]+2*b[k])/3]));
+  n.strokes=[selected?paint(ink):{type:'SOLID',color:tone(rgb(color[ink]),rgb(color[fill])),opacity:1}];
+  if(flexible)n.dashPattern=[3,2];
+  const t=text(p,s,x+7,y+(h<22?.5:4),'meta',ink);
+  if(t.width>w-14||t.y+t.height>y+h)throw new Error(name+' block title does not fit: '+s);
 }
-function footer(p,s,x=252,y=862,end=1412){ hline(p,x,y-13,end-x); detail(p,s,x,y); }
-const alertness=[.18,.24,.38,.56,.71,.74,.69,.60,.50,.46,.54,.55,.48,.40,.31,.25,.18,.12];
-function energy(p,x,y,h,fraction) {
-  rect(p,'Circadian alertness',x,y,4,h,'sleep',null,0).opacity=fraction;
+function pair(p,name,value,x,right,y){
+  meta(p,name,x,y); text(p,value,right,y,'body','ink','right');
 }
-function range(p,x,y,w,low,mid,high,scale=high) {
-  rect(p,'PERT range',x,y,w,3,'line',null,1.5);
-  rect(p,'Optimistic to pessimistic',x+w*low/scale,y,w*(high-low)/scale,3,'sleep',null,1.5);
-  rect(p,'Expected effort marker',x+w*mid/scale-1,y-2,2,7,'primary');
-}
-
-sheet('01-design-system'); screen('01-design-system');
-rect(root,'Atelier cover',0,0,440,900,'primary');
-tx(root,'ORDO / PRODUCT DESIGN',48,50,'label','paper');
-tx(root,'A calmer',48,156,'hero','paper'); tx(root,'working day.',48,228,'hero','paper');
-hline(root,48,340,336,'sleep');
-tx(root,'Atelier',48,365,'section','paper');
-tx(root,'A desktop field guide for planning',48,417,'body','paper');
-tx(root,'work around a human day.',48,441,'body','paper');
-tx(root,'01 / 07     •     DESIGN REVIEW',48,835,'micro','paper');
-tx(root,'Design system',486,46,'title'); detail(root,'Warm paper, quiet rules, and one dominant action per surface.',488,105);
-label(root,'01   COLOR / SEMANTIC SIGNAL',488,147);
-const palette=[['canvas','Canvas'],['rail','Rail'],['line','Rule'],['ink','Ink'],['primary','Action'],['sleep','Sleep'],['meal','Meal'],['recovery','Recovery'],['leisure','Discretionary'],['risk','Risk']];
-palette.forEach(([key,name],i)=>{const x=488+i*91;rect(root,name+' swatch',x,175,74,39,key,'line',4);label(root,name,x,223);tx(root,P[key],x,242,'micro','muted');});
-hline(root,488,279,896); label(root,'02   TYPOGRAPHY / PLAIN ZERO',488,300); label(root,'03   ACTIONS / STATES',934,300);
-tx(root,'Plan the week',488,332,'title'); tx(root,'Focus & recovery',488,391,'section');
-tx(root,'Regular text · 15 px',488,429,'body'); tx(root,'00:00  /  10:30  /  120 min',488,472,'number','primary');
-detail(root,'Liberation Sans. Plain tabular digits with no interior marks.',488,521);
-shortcut(root,'Auto-schedule','⇧A',934,337,180,'primary',true); shortcut(root,'Quick actions','⌘K',1126,337,172,'normal',true);
-badge(root,'At risk',934,386,'risk',64); badge(root,'Committed',1008,386,'primary',94); toggle(root,1114,386,true); toggle(root,1166,386,false);
-block(root,'Deep work','09:00–10:30',934,430,160,46,0); block(root,'Lunch','12:30–13:00',1106,430,172,46,2);
-check(root,934,500); tx(root,'Outline the revised homepage',962,499,'strong'); tx(root,'45–75m',1260,499,'micro','muted'); hline(root,934,529,450);
-hline(root,488,568,896); label(root,'04   SPACING / SHAPE',488,588); label(root,'05   RECOVERY / EMPTY / CONFLICT',934,588);
-[4,8,12,16,24,32,48].forEach((val,i)=>{rect(root,'Spacing '+val,488+56*i,625,Math.max(4,val),8,'primary');tx(root,String(val),488+56*i,642,'micro','muted');});
-detail(root,'1 px rules · 4 px controls · 8 px panels · 12 px switches',488,682);
-detail(root,'Keyboard focus: accented outline; hover never carries meaning alone.',488,710);
-label(root,'CIRCADIAN ALERTNESS',934,621); rect(root,'Gauge track',934,647,280,8,'line',null,4); rect(root,'Gauge value',934,647,207,8,'primary',null,4); tx(root,'74%',1232,638,'clock','primary');
-detail(root,'Empty: show one concrete next step.',934,684); tx(root,'Conflict: explain what moved and protect fixed commitments.',934,712,'detail','risk');
-footer(root,'Native OpenPencil tokens, type styles, actions and editable desktop frames.',488,855);
+sheet('01-design-system'); screen('01-design-system'); chrome('Settings');
+heading('Design system','Ordo desktop');
+text(root,'Typography',244,166,'section');
+[['Page title','title','22 px / Semibold'],['Section title','section','14 px / Semibold'],['Task title','row','13 px / Medium'],['06:00 · 10:42 · 120 min','meta','12 px / Regular']].forEach(([s,k,size],i)=>{
+  const y=199+i*49; line(root,244,y,530); text(root,s,244,y+10,k); meta(root,size,774,y+14,'right');
+});
+text(root,'Controls',826,166,'section'); line(root,826,199,590);
+button(root,'Auto-schedule',826,214,136,'primary',true); button(root,'Add task',974,214,94); button(root,'Auto-schedule',1080,214,136,'disabled',true);
+switchAt(root,1240,219); check(root,1300,222,true,true);
+line(root,826,262,590); field(root,'Project','Portfolio refresh',826,277,220,true); field(root,'Window','10:30–11:15',1062,277,220);
+text(root,'Surfaces',244,442,'section');
+[['Canvas','white'],['Sidebar','inset'],['Divider','rule'],['Text','ink'],['Secondary','secondary'],['Muted','muted']].forEach(([s,key],i)=>{
+  const x=244+i*96; box(root,s,x,474,83,44,key,'rule',6); meta(root,s,x,528); meta(root,color[key],x,550);
+});
+text(root,'Calendar categories',826,442,'section');
+categories.forEach(([name],i)=>block(root,name,826+(i%3)*194,474+Math.floor(i/3)*48,180,34,i,i===4));
+line(root,244,616,1172);
+text(root,'Schedule states',244,639,'section');
+block(root,'Committed session',244,675,169,34,0);
+block(root,'Flexible session',425,675,169,34,0,true);
+text(root,'Deadline missed',826,684,'body','red');
+text(root,'Your day is open',244,758,'section'); button(root,'Create first task',244,784,144,'primary');
+text(root,'Two meetings overlap',826,758,'section'); meta(root,'14:00–14:30',826,784);
 
 sheet('02-onboarding');
-function setup(index) {
-  screen(index?'02b-onboarding-guardrails':'02-onboarding',index);
-  rect(root,'Setup rail',0,0,440,900,'primary');
-  tx(root,'ordo',48,43,'brand','paper'); tx(root,'WORKSPACE SETUP',48,116,'label','paper');
-  tx(root,'Find your',48,202,'hero','paper'); tx(root,'rhythm.',48,270,'hero','paper');
-  tx(root,'Start with your energy, not an empty grid.',48,389,'body','paper');
-  hline(root,48,445,344,'sleep');
-  tx(root,'01   Your chronotype',48,472,'clock','paper'); tx(root,'02   Your guardrails',48,518,'clock','paper');
-  tx(root,'●  Private and stored on this device',48,831,'detail','paper');
-  const x=516,w=840;
-  label(root,index?'STEP 2 OF 2':'STEP 1 OF 2',x,75);
-  tx(root,index?'Protect the essentials':'When are you at your best?',x,121,'title');
-  detail(root,index?'These bounds help Ordo keep rest on the calendar. Edit them anytime in Settings.':'Ordo uses this as a starting point for placing demanding work and recovery.',x,181);
-  ['Early Bird','Balanced','Night Owl'].forEach((s,i)=>{
-    const c=card(root,s,x+i*285,230,270,145,i===1?'select':'paper');
-    rect(c,'Choice ring',18,20,18,18,'paper',i===1?'primary':'quiet',9);
-    if(i===1) rect(c,'Selected center',22,24,10,10,'primary',null,5);
-    tx(c,s,46,19,'sub'); label(c,['PEAK 09:00','PEAK 10:30','PEAK 14:30'][i],18,67);
-    detail(c,['Wind down around 22:00','Wind down around 23:00','Wind down around 00:30'][i],18,104);
+function onboarding(step){
+  screen(step?'02b-onboarding-guardrails':'02-onboarding',step);
+  box(root,'Setup rail',0,0,220,900,'inset'); vert(root,219,0,900); text(root,'Ordo',20,22,'section');
+  ['Chronotype','Guardrails'].forEach((s,i)=>{
+    if(i===step)box(root,'Current step',10,66+i*34,200,30,'white','rule',6);
+    check(root,21,74+i*34,i<step,true); text(root,s,45,72+i*34,i===step?'row':'body');
   });
-  hline(root,x,421,w); label(root,'DAILY GUARDRAILS',x,448);
-  field(root,'Sleep target','8 h 00 m',x,479,270);
-  field(root,'Sustainable focus cap','120 min',x+285,479,270);
-  callout(root,'Include sleep, meals and recovery','Plan the full 24-hour day rather than just working hours.',x,568,w,'paper'); toggle(root,x+w-66,588,true);
-  hline(root,x,753,w);
-  if(index) btn(root,'Back',x,785,92);
-  btn(root,'Load sample week',index?x+110:x,785,166);
-  btn(root,index?'Start with empty workspace':'Continue',1140,785,216,'primary');
-  detail(root,'Sample data is editable and can be reset in Settings.',x,844);
+  meta(root,'Local workspace',20,830);
+  const x=292,w=644;
+  text(root,step?'Set your planning guardrails':'When are you most alert?',x,100,'title');
+  meta(root,step?'Balanced chronotype · estimated peak at 10:30':'Choose the rhythm that best matches your day.',x,137);
+  if(!step){
+    [['Early Bird','09:00','22:00'],['Balanced','10:30','23:00'],['Night Owl','14:30','00:30']].forEach(([s,peak,rest],i)=>{
+      const y=188+i*66; line(root,x,y,w); check(root,x+6,y+17,i===1,true);
+      text(root,s,x+32,y+14,'section'); meta(root,'Peak '+peak,x+300,y+17); meta(root,'Wind down '+rest,x+w,y+17,'right');
+    });
+    line(root,x,386,w); button(root,'Continue',x+w-100,411,100,'primary');
+  }else{
+    line(root,x,188,w);
+    field(root,'Sleep target','8 h',x,212,196); field(root,'Continuous focus limit','120 min',x+225,212,196);
+    line(root,x,291,w); text(root,'Include sleep, meals and recovery',x,313,'row'); switchAt(root,x+w-34,311);
+    line(root,x,361,w);
+    button(root,'Back',x,388,66); button(root,'Load sample week',x+78,388,146);
+    button(root,'Start with empty workspace',x+w-222,388,222,'primary');
+  }
 }
-setup(0); setup(1);
+onboarding(0); onboarding(1);
 
 sheet('03-today-focus');
-const timeline=[
-  ['08:30','Morning review','Routine · 20 min',3,'Committed','Done',8],
-  ['09:00','Portfolio direction','Portfolio refresh · 75 min',0,'Committed','Done',9],
-  ['10:30','Draft interaction notes','Portfolio refresh · 45 min',0,'Committed','In progress',10],
-  ['11:30','Design group check-in','Fixed meeting · 30 min',5,'Committed','Fixed',11],
-  ['12:30','Lunch','Protected · 30 min',2,'Essential','Protected',12],
-  ['13:15','Walk and reset','Recovery · 15 min',3,'Essential','Protected',13],
-  ['13:30','Collect references','Suggested gap · until 13:50',0,'Flexible','Suggested',13],
-  ['14:00','Build homepage','Portfolio refresh · 90 min',0,'Committed','Planned',14],
-];
-function today(empty=false) {
-  screen(empty?'03b-today-empty':'03-today-focus',Number(empty));
-  chrome('Today',null,empty); heading('Monday, 5 October','Today & focus  /  Week 41');
-  const x=252, w=856, side=1140;
-  vline(root,side,64,836); rect(root,'Inspector background',side+1,64,299,836,'paper');
+function today(empty=false){
+  screen(empty?'03b-today-empty':'03-today-focus',+empty); chrome('Today',empty);
+  heading('Monday, 5 October','Today');
+  const x=244,end=1096;
+  vert(root,1120,56,844);
+  text(root,'Readiness',1144,84,'section');
   if(empty){
-    const c=card(root,'Empty workspace',x,216,w,282);
-    label(c,'START HERE',28,28); tx(c,'Your day is open.',28,68,'section');
-    detail(c,'Add a task to start building your schedule.',28,112);
-    btn(c,'Create first task',28,168,170,'primary');
-  } else {
-    const focus=card(root,'Active focus',x,183,w,119,'select');
-    label(focus,'ACTIVE FOCUS   /   PORTFOLIO REFRESH',18,14); tx(focus,'Draft interaction notes',18,36,'section');
-    detail(focus,'Session 2 of 3   ·   10:30–11:15',18,77);
-    right(focus,'Elapsed 24:08 / 45:00 · ends 11:15',w-18,22,'strong','primary');
-    shortcut(focus,'Pause','P',w-350,58,104);
-    shortcut(focus,'+15m','+',w-238,58,104);
-    shortcut(focus,'Done','⌘↵',w-126,58,108,'primary');
-    const gap=card(root,'Next up / protected gap',x,313,w,79);
-    label(gap,'NEXT UP   /   GAP DISPATCH',18,11); tx(gap,'Collect references',18,31,'sub');
-    detail(gap,'13:30–13:50 · After the walk, before Build homepage at 14:00.',18,54);
-    btn(gap,'Use this gap',w-157,24,138);
-    label(root,'TODAY’S TIMELINE',x,411); detail(root,'Alertness strip · dashed = flexible',x+162,409);
-    right(root,'PROTECTION',x+w-132,411,'label'); right(root,'STATUS',x+w-12,411,'label');
-    timeline.forEach(([time,title,sub,cat,tier,status,hour],i)=>{
-      const y=437+i*50; hline(root,x,y,w);
-      if(i===2) rect(root,'Current session background',x,y+1,w,49,'select');
-      tx(root,time,x+12,y+17,'clock',i===2?'primary':'muted');
-      energy(root,x+79,y+1,49,alertness[hour-6]);
-      block(root,title,sub,x+102,y+3,w-309,44,cat,i===2,tier==='Flexible');
-      right(root,tier,x+w-132,y+18);
-      right(root,status,x+w-12,y+18,i===2?'label':'micro',i===2?'primary':'muted');
-    });
+    meta(root,'No plan yet',1144,111);
+    text(root,'Your day is open',x,195,'section'); button(root,'Create first task',x,228,144,'primary'); return;
   }
-  label(root,'DAY INSPECTOR',1161,101); tx(root,'Readiness',1161,130,'section');
-  if(empty) {
-    hline(root,1161,176,251); detail(root,'No readiness data yet.',1161,194);
-    detail(root,'Create a task to start planning.',1161,217);
-    footer(root,'No plan yet.');
-    return;
-  }
-  const metrics=[['Sleep debt','35 min','vs. your target'],['Circadian alertness','74%','Expected at 10:42'],['Duration bias','1.08×','Observed vs. estimate']];
-  for(const [i,[title,val,sub]] of metrics.entries()){
-    const y=183+i*105; hline(root,1161,y,254); label(root,title,1161,y+13); tx(root,val,1161,y+34,'number','primary'); detail(root,sub,1161,y+74);
-  }
-  rect(root,'Readiness meter background',1298,337,112,8,'line',null,4);
-  rect(root,'Readiness meter fill',1298,337,83,8,'primary',null,4);
-  hline(root,1161,499,254); tx(root,'Quick replan',1161,523,'section');
-  detail(root,'What changed?',1161,563); field(root,'Disruption','Add a fixed meeting',1161,593,250);
-  field(root,'Window','Today · 14:00–14:45',1161,665,250);
-  btn(root,'Review changes',1161,748,250,'primary');
-  detail(root,'Nothing moves until you confirm.',1161,803);
-  footer(root,'Last planned at 09:00 · Stored locally');
+  const sessions=[
+    ['08:30','Morning review','20 min','Committed','Done',.38],
+    ['09:00','Portfolio direction','75 min','Committed','Done',.58],
+    ['10:30','Draft interaction notes','45 min','Committed','In progress',.74],
+    ['11:30','Design group check-in','30 min','Fixed','Upcoming',.70],
+    ['12:30','Lunch','30 min','Essential','Protected',.56],
+    ['13:15','Walk and reset','15 min','Essential','Protected',.49],
+    ['13:30','Collect references','20 min','Flexible','Suggested',.48],
+    ['14:00','Build homepage','90 min','Committed','Upcoming',.53],
+  ];
+  box(root,'Current session band',x,151,end-x,82,'inset');
+  meta(root,'Focus session',x+14,163); text(root,'Draft interaction notes',x+14,184,'section');
+  meta(root,'Elapsed 24:08 / 45:00 · ends 11:15',end-14,163,'right');
+  button(root,'Pause',end-232,188,64); button(root,'+15m',end-160,188,64); button(root,'Done',end-88,188,74,'primary');
+  text(root,'Next up',x,263,'section'); text(root,'Collect references',x+88,263,'row');
+  meta(root,'13:30–13:50 · between Walk and Build homepage',x+88,285);
+  button(root,'Use this gap',end-110,263,110);
+  line(root,x,321,end-x);
+  text(root,'Timeline',x,345,'section'); meta(root,'Alertness',x+94,347);
+  meta(root,'Protection',end-230,347,'right'); meta(root,'Status',end-12,347,'right');
+  sessions.forEach(([time,title,duration,tier,status,alert],i)=>{
+    const y=376+i*48; line(root,x,y,end-x);
+    meta(root,time,x,y+16); box(root,'Alertness sample',x+76,y+1,3,47,'fixedInk',null,0).opacity=alert;
+    if(tier==='Flexible')box(root,'Flexible session outline',x+93,y+6,453,36,'white','border',6).dashPattern=[3,2];
+    if(status==='In progress')box(root,'Current session selection',x+93,y+6,453,36,'inset',null,6);
+    text(root,title,x+104,y+15,'row'); meta(root,duration,x+533,y+16,'right');
+    meta(root,tier,end-230,y+16,'right'); text(root,status,end-12,y+15,status==='In progress'?'row':'body','secondary','right');
+  });
+  line(root,x,760,end-x);
+  [['Sleep debt','35 min'],['Circadian alertness','74%'],['Duration bias','1.08×']].forEach(([k,v],i)=>{
+    const y=121+i*44; line(root,1144,y,272); pair(root,k,v,1144,1416,y+13);
+  });
+  line(root,1144,253,272); text(root,'Quick replan',1144,282,'section');
+  field(root,'Disruption','Fixed meeting',1144,314,272,true); field(root,'Window','Today · 14:00–14:45',1144,379,272);
+  button(root,'Review changes',1144,447,272);
 }
 today(); today(true);
 
 sheet('04-calendar-7day');
-const days=['Mon 05','Tue 06','Wed 07','Thu 08','Fri 09','Sat 10','Sun 11'];
-const weekData=[
-  [[9,1.25,'Portfolio direction',0],[10.5,.75,'Draft notes',0],[11.5,.5,'Design group',5],[12.5,.5,'Lunch',2],[13.25,.25,'Walk',3],[14,1.5,'Build homepage',0],[15.5,.75,'Review type scale',0],[19,1.25,'Free time',4]],
-  [[9,1.5,'Build homepage',0],[12,.75,'Lunch',2],[14,1.5,'Statistics',0],[18,1,'Free time',4]],
-  [[8.5,1.5,'Writing block',0],[11,1,'1:1',5],[12.5,.75,'Lunch',2],[16,1,'Recovery',3]],
-  [[9.5,1.5,'Build homepage',0],[12,.75,'Lunch',2],[14,1.5,'Statistics',0],[18.5,1.25,'Free time',4]],
-  [[9,1.5,'Design review',5],[12.5,.75,'Lunch',2],[14,1.5,'Ship portfolio',0],[17,1,'Recovery',3]],
-  [[9,1.5,'Reading group',5],[12,.75,'Lunch',2],[16,1.5,'Outdoors',4]],
-  [[9.5,1.5,'Statistics',0],[12,.75,'Lunch',2],[17,1.5,'Free time',4]],
+const days=['Mon 5','Tue 6','Wed 7','Thu 8','Fri 9','Sat 10','Sun 11'];
+const week=[
+  [[9,1.25,'Direction',0],[10.5,.75,'Draft notes',0],[11.5,.5,'Design group',5],[12.5,.5,'Lunch',2],[13.25,.25,'Walk',3],[14,1.5,'Homepage',0],[15.5,.75,'Type scale',0,true],[19,1.25,'Free time',4,true]],
+  [[9,1.5,'Homepage',0],[12,.75,'Lunch',2],[14,1.5,'Statistics',0,true],[18,1,'Free time',4,true]],
+  [[8.5,1.5,'Writing',0,true],[11,1,'1:1',5],[12.5,.75,'Lunch',2],[16,1,'Recovery',3]],
+  [[9.5,1.5,'Homepage',0],[12,.75,'Lunch',2],[14,1.5,'Statistics',0,true],[18.5,1.25,'Free time',4,true]],
+  [[9,1.5,'Design review',5],[12.5,.75,'Lunch',2],[14,1.5,'Ship folio',0],[17,1,'Recovery',3]],
+  [[9,1.5,'Reading group',5],[12,.75,'Lunch',2],[16,1.5,'Outdoors',4,true]],
+  [[9.5,1.5,'Statistics',0,true],[12,.75,'Lunch',2],[17,1.5,'Free time',4,true]],
 ];
-function calendar(inspect=false) {
-  screen(inspect?'04b-calendar-inspector':'04-calendar-7day',+inspect);
-  chrome('Calendar'); heading('5–11 October','Local time · 06:00–23:30 · Shading shows alertness · Dashed = flexible');
-  const left=252, start=347, top=213, body=252, end=inspect?977:1412, col=(end-start)/7;
-  const from=6, to=23.5, zoom=36, yAt=hour=>body+(hour-from)*zoom, bottom=yAt(to);
-  btn(root,'‹',252,167,30); btn(root,'Today',288,167,62); btn(root,'›',356,167,30);
-  key(root,402,179,true);
-  btn(root,'24 h',end-150,167,58); btn(root,'Waking',end-86,167,86,'selected');
-  rect(root,'Calendar grid',left,top,end-left,bottom-top,'paper','line',4);
-  rect(root,'Overnight sleep band',left+1,top+20,end-left-2,19,'sleepBg');
-  label(root,'Sleep',left+8,top+22);
-  days.forEach((day,i)=>{
-    if(!i) rect(root,'Today day header',start,top+1,col,19,'select');
-    tx(root,day,start+i*col+8,top+3,'micro',i===0?'primary':'muted');
-    tx(root,'23:30–06:00',start+i*col+8,top+22,'micro','primary');
-    vline(root,start+i*col,top,bottom-top);
+function calendar(inspect=false){
+  screen(inspect?'04b-calendar-inspector':'04-calendar-7day',+inspect); chrome('Calendar');
+  const left=244, start=330,end=inspect?976:1416,col=(end-start)/7, top=206, body=250;
+  const yAt=h=>body+(h-6)*28+Math.max(0,Math.min(h-11,3))*44, bottom=yAt(23.5);
+  heading('5–11 October','Local time · 06:00–23:30 · 11:00–14:00 expanded');
+  button(root,'Today',244,151,64);
+  [false,true].forEach((next,i)=>{
+    const x=316+i*35;
+    box(root,next?'Next week':'Previous week',x,151,30,30,'white','border',6);
+    const sign=next?1:-1;
+    segment(root,x+15-sign*2,159,x+15+sign*3,166); segment(root,x+15+sign*3,166,x+15-sign*2,173);
   });
-  for(let hour=from;hour<to;hour++) {
-    const y=yAt(hour); hline(root,left,y,end-left);
-    tx(root,String(hour).padStart(2,'0')+':00',left+8,y+4,'micro','muted');
-    energy(root,start-5,y,Math.min(zoom,bottom-y),alertness[hour-from]);
+  let keyX=395;
+  categories.forEach(([s,fill,ink])=>{
+    box(root,s+' legend swatch',keyX,162,8,8,fill,ink,2);
+    keyX+=meta(root,s,keyX+13,158).width+23;
+  });
+  button(root,'24 h',end-128,151,52); button(root,'Waking',end-70,151,70,'selected');
+  box(root,'Calendar grid',left,top,end-left,bottom-top,'white','rule');
+  box(root,'Sleep band',left+1,top+23,end-left-2,21,'sleep');
+  meta(root,'Sleep',left+8,top+26);
+  days.forEach((day,i)=>{
+    const x=start+i*col;
+    if(!i)box(root,'Today column header',x,top+1,col,22,'inset');
+    text(root,day,x+8,top+4,'meta');
+    text(root,'23:30–06:00',x+8,top+26,'meta','sleepInk'); vert(root,x,top,bottom-top);
+  });
+  const energy=[.17,.24,.38,.58,.74,.70,.56,.49,.53,.49,.44,.42,.36,.29,.23,.19,.15,.12];
+  for(let hour=6;hour<24;hour++){
+    const y=yAt(hour);
+    line(root,left,y,end-left);
+    meta(root,String(hour).padStart(2,'0')+':00',left+8,y+3);
+    box(root,'Circadian alertness',start-5,y,3,yAt(Math.min(hour+1,23.5))-y,'sleepInk').opacity=energy[hour-6];
   }
-  tx(root,'23:30',left+8,bottom+2,'micro','muted');
-  const now=yAt(10+42/60);
-  rect(root,'Now label',left+46,now-9,41,18,'risk',null,4); tx(root,'10:42',left+51,now-7,'micro','paper');
-  hline(root,left+87,now,start+3-(left+87),'risk');
-  hline(root,start+col-3,now,3,'risk');
-  for(const [i,day] of weekData.entries()){
-    for(const [hour,duration,title,cat] of day) {
-      const short={'Portfolio direction':'Direction','Review type scale':'Type scale','Build homepage':'Homepage','Reading group':'Reading','Design review':'Review','Ship portfolio':'Ship folio','Writing block':'Writing'};
-      const t=inspect?(short[title]??title):title;
-      const flexible=cat===4||['Review type scale','Writing block','Statistics'].includes(title);
-      block(root,t,'',start+i*col+3,yAt(hour),col-6,yAt(hour+duration)-yAt(hour),cat,inspect&&i===0&&hour===10.5,flexible);
-    }
+  meta(root,'23:30',left+8,bottom+2); line(root,left,bottom,end-left);
+  const now=yAt(10.7);
+  box(root,'Current time',left+42,now-8,37,17,'red',null,4); text(root,'10:42',left+60.5,now-7,'meta','white','center');
+  line(root,left+79,now,start+3-(left+79),'red');
+  line(root,start+col-3,now,3,'red');
+  for(const [i,day] of week.entries())for(const [h,d,s,cat,flex] of day){
+    const narrow={'Reading group':'Reading','Design review':'Review','Design group':'Check-in'};
+    const title=inspect?(narrow[s]??s):s;
+    block(root,title,start+i*col+3,yAt(h),col-6,yAt(h+d)-yAt(h),cat,flex,inspect&&i===0&&h===10.5);
   }
   if(inspect){
-    const d=drawer('Block inspector','Monday, 5 October · From your weekly plan');
-    badge(d,'Committed',28,114,'primary',88);
-    tx(d,'Draft interaction notes',28,153,'section'); tx(d,'10:30–11:15',28,191,'number','primary');
-    detail(d,'Portfolio refresh · 45 planned minutes',28,232);
-    hline(d,28,264,384); tx(d,'Why here',28,278,'sub');
-    [['Circadian alertness','74% · near 10:30 peak'],['Deadline','Today 17:00'],['Dependency','Direction'],['Remaining slack','25 min']].forEach(([name,value],i)=>{
-      const y=310+i*29;
-      detail(d,name,28,y); right(d,value,i===2?396:412,y,'detail','ink');
-      if(i===2) tick(d,402,y+3,'recovery');
-    });
-    hline(d,28,423,384);
-    label(d,'PERT ESTIMATE',28,440); right(d,'30 / 45 / 75 min',412,440,'label');
-    range(d,28,474,384,30,47.5,75,90);
-    hline(d,28,500,384); label(d,'SESSION LOG',28,520);
-    field(d,'Effective effort','45 min',28,549,182); field(d,'Extra time','15 min',226,549,186);
-    callout(d,'Schedule impact preview','+15 min moves Review type scale → 15:45',28,624,384);
-    btn(d,'Log progress',28,735,183,'primary'); btn(d,'Mark complete',228,735,184);
+    const d=drawer('Block inspector','Monday, 5 October');
+    text(d,'Draft interaction notes',24,109,'section'); meta(d,'10:30–11:15 · Portfolio refresh',24,135);
+    meta(d,'Committed',416,111,'right'); line(d,24,170,392);
+    text(d,'Why here',24,191,'section');
+    [['Circadian alertness','74% · near 10:30 peak'],['Deadline','Today 17:00'],['Dependency met','Direction'],['Remaining slack','25 min']].forEach(([k,v],i)=>pair(d,k,v,24,416,225+i*33));
+    line(d,24,352,392); text(d,'PERT estimate',24,374,'section'); meta(d,'30 / 45 / 75 min',416,376,'right');
+    range(d,24,415,392,30,47.5,75,90);
+    line(d,24,445,392); text(d,'Log execution',24,469,'section');
+    field(d,'Effective effort','45 min',24,503,188); field(d,'Extra time','15 min',228,503,188);
+    box(d,'Schedule impact band',24,579,392,65,'inset');
+    text(d,'Schedule impact',36,591,'row'); meta(d,'+15 min moves Review type scale to 15:45',36,616);
+    button(d,'Log progress',24,672,120,'primary'); button(d,'Mark complete',156,672,124);
   }
 }
 calendar(); calendar(true);
 
 sheet('05-tasks-projects');
-const tasks = [
-  ['Draft interaction notes','Portfolio refresh','30 / 45 / 75','Today 17:00','High','Committed','Direction'],
-  ['Review type scale','Portfolio refresh','15 / 20 / 35','Today 18:00','Medium','Flexible','—'],
-  ['Build homepage','Portfolio refresh','60 / 90 / 120','Fri 17:00','High','Committed','Draft notes'],
-  ['Prepare discussion notes','Reading group','30 / 45 / 60','Thu 19:00','Medium','Flexible','—'],
-  ['Collect references','Portfolio refresh','15 / 30 / 45','Fri 16:00','Low','Flexible','—'],
-  ['Send reading prompts','Reading group','10 / 15 / 20','Fri 18:00','Low','Committed','Discussion'],
-  ['Outline the revised homepage','Portfolio refresh','30 / 45 / 75','Done','Medium','Flexible','—'],
-  ['Portfolio direction','Portfolio refresh','45 / 60 / 75','Done','High','Committed','—'],
+const tasks=[
+  ['Draft interaction notes','Portfolio refresh',[30,45,75],'Today 17:00','High','Committed','Direction','25 min'],
+  ['Review type scale','Portfolio refresh',[15,20,35],'Today 18:00','Medium','Flexible','—','2 h'],
+  ['Build homepage','Portfolio refresh',[60,90,120],'Fri 17:00','High','Committed','Draft notes','1 d'],
+  ['Prepare discussion notes','Reading group',[30,45,60],'Thu 19:00','Medium','Flexible','—','2 d'],
+  ['Collect references','Portfolio refresh',[15,30,45],'Fri 16:00','Low','Flexible','—','3 d'],
+  ['Send reading prompts','Reading group',[10,15,20],'Fri 18:00','Low','Committed','Discussion','4 d'],
+  ['Outline revised homepage','Portfolio refresh',[30,45,75],'Done','Medium','Flexible','—','—'],
+  ['Portfolio direction','Portfolio refresh',[45,60,75],'Done','High','Committed','—','—'],
 ];
-function taskScreen(edit=false) {
-  screen(edit?'05b-task-editor':'05-tasks-projects',+edit);
-  chrome('Tasks & projects','Workspace / Tasks'); heading('Tasks & projects','6 open  /  2 completed  /  2 projects');
-  btn(root,'New task',edit?845:1280,104,132,'primary');
-  const nav=frame(root,'Project navigation',252,193,192,648,'rail');
-  label(nav,'PROJECTS',14,17); btn(nav,'+',149,9,32);
-  ['All tasks','Portfolio refresh','Reading group','No project'].forEach((name,i)=>{
-    const y=62+i*43;
-    if(!i) rect(nav,'Selected project',6,y,179,36,'select',null,4);
-    rect(nav,name+' marker',14,y+14,8,8,['primary','sleep','recovery','fixed'][i],null,2);
-    tx(nav,name,33,y+9,i===0?'strong':'body'); tx(nav,['8','5','3','0'][i],165,y+12,'micro','muted');
+function tasksPage(edit=false){
+  screen(edit?'05b-task-editor':'05-tasks-projects',+edit); chrome('Tasks');
+  heading('Tasks','6 open · 2 completed');
+  const x=449,end=edit?976:1416,w=end-x;
+  const navTop=156;
+  text(root,'Projects',244,navTop,'section'); button(root,'+',382,navTop-5,29);
+  ['All tasks','Portfolio refresh','Reading group','No project'].forEach((s,i)=>{
+    const y=195+i*34;
+    if(!i)box(root,'Selected project',239,y,175,30,'inset',null,6);
+    text(root,s,248,y+6,i?'body':'row'); meta(root,['8','5','3','0'][i],402,y+8,'right');
   });
-  hline(nav,14,261,162); detail(nav,'Select a project to filter.',14,281);
-  const x=467,w=edit?510:945;
-  btn(root,'All',x,193,57,'selected'); btn(root,'Open',x+64,193,66); btn(root,'Completed',x+138,193,106);
-  btn(root,'Filter',x+w-158,193,70); btn(root,'Sort',x+w-80,193,80);
-  rect(root,'Column header',x,250,w,36,'rail','line',4);
-  const cols=edit?[35,270,390]:[35,306,429,541,626,751,850];
-  const heads=edit?['TASK','PERT EST.','DEADLINE']:['TASK / PROJECT','PERT EST.','DEADLINE','LOAD','PROTECTION','DEPENDS ON','SLACK'];
-  const pertRight=x+cols[2]-23;
-  heads.forEach((s,i)=>i===1?right(root,s,pertRight,262,'label'):label(root,s,x+cols[i],262));
-  for(const [i,row] of tasks.entries()){
-    const [title,project,pert,due,load,protection,dep]=row,y=286+i*57;
-    if(edit&&!i) rect(root,'Task being edited',x,y,w,57,'select');
-    hline(root,x,y+56,w);
-    check(root,x+8,y+20,i>=6); tx(root,title,x+35,y+10,'strong'); detail(root,project,x+35,y+32);
-    const [low,mode,high]=pert.split(' / ').map(Number), expected=(low+4*mode+high)/6;
-    right(root,Number(expected.toFixed(1))+' min',pertRight,y+12,'label','ink');
-    range(root,pertRight-68,y+37,68,low,expected,high,120);
-    tx(root,due,x+cols[2],y+20,'micro',i===0?'risk':'muted');
+  vert(root,426,151,627);
+  button(root,'All',x,151,44,'selected'); button(root,'Open',x+51,151,57); button(root,'Completed',x+115,151,104);
+  button(root,'Filter',end-155,151,59); button(root,'New task',end-88,151,88,'primary');
+  const cols=edit?[37,312,360]:[37,362,405,539,637,756,950];
+  const heads=edit?['Task','PERT','Deadline']:['Task','PERT','Deadline','Load','Protection','Depends on','Slack'];
+  line(root,x,200,w);
+  heads.forEach((s,i)=>meta(root,s,x+cols[i],215,i===1||i===6?'right':'left'));
+  tasks.forEach(([title,project,[lo,mid,hi],due,load,tier,dep,slack],i)=>{
+    const y=245+i*55;
+    if(edit&&!i)box(root,'Selected task',x,y,w,55,'inset');
+    line(root,x,y,w); check(root,x+8,y+20,i>=6);
+    text(root,title,x+cols[0],y+9,'row');
+    meta(root,project,x+cols[0],y+29);
+    const exp=(lo+4*mid+hi)/6;
+    text(root,Number(exp.toFixed(1))+' min',x+cols[1],y+10,'row','ink','right'); range(root,x+cols[1]-66,y+36,66,lo,exp,hi);
+    meta(root,due,x+cols[2],y+20);
     if(!edit){
-      tx(root,load,x+cols[3],y+20,'micro','muted');
-      rect(root,protection+' tier',x+cols[4],y+16,93,24,protection==='Flexible'?'paper':'committed',protection==='Flexible'?'line':null,4);
-      tx(root,protection,x+cols[4]+8,y+21,'label',protection==='Flexible'?'muted':'primary');
-      detail(root,dep,x+cols[5],y+20); tx(root,['25 min','2 h','1 d','2 d','3 d','4 d','—','—'][i],x+cols[6],y+20,'micro',i===0?'risk':'muted');
+      meta(root,load,x+cols[3],y+20);
+      if(tier==='Committed')dot(root,x+cols[4],y+25,'fixedInk');
+      else box(root,'Flexible status outline',x+cols[4],y+25,6,6,null,'secondary',3);
+      meta(root,tier,x+cols[4]+13,y+20);
+      meta(root,dep,x+cols[5],y+20); meta(root,slack,x+cols[6],y+20,'right');
     }
-  }
-  footer(root,'Select a task to edit its estimate, deadline or dependencies.');
-  if(edit) {
-    const d=drawer('Edit task','Task details / Portfolio refresh');
-    field(d,'Task name','Draft interaction notes',28,122,384);
-    field(d,'Project','Portfolio refresh',28,204,384,true);
-    label(d,'PERT ESTIMATE · MINUTES',28,299);
-    field(d,'Optimistic','30',28,327,116); field(d,'Most likely','45',161,327,116); field(d,'Pessimistic','75',294,327,118);
-    field(d,'Deadline','Mon 5 Oct · 17:00',28,415,188); field(d,'Deadline kind','Soft',234,415,178,true);
-    field(d,'Cognitive load','High · 80%',28,499,188,true); field(d,'Protection','Committed',234,499,178,true);
-    field(d,'Prerequisite · finish to start','Portfolio direction  ×',28,583,384);
-    hline(d,0,752,440); btn(d,'Cancel',188,777,94); btn(d,'Save task',296,777,116,'primary');
+  });
+  line(root,x,685,w);
+  if(edit){
+    const d=drawer('Edit task','Portfolio refresh');
+    field(d,'Task name','Draft interaction notes',24,108,392);
+    field(d,'Project','Portfolio refresh',24,174,392,true);
+    line(d,24,244,392); text(d,'PERT estimate',24,261,'section');
+    field(d,'Optimistic','30 min',24,290,120); field(d,'Most likely','45 min',160,290,120); field(d,'Pessimistic','75 min',296,290,120);
+    field(d,'Deadline','Mon 5 Oct · 17:00',24,359,188); field(d,'Deadline kind','Soft',228,359,188,true);
+    field(d,'Cognitive load','High',24,425,188,true); field(d,'Protection','Committed',228,425,188,true);
+    field(d,'Dependency','Portfolio direction',24,491,392,true);
+    line(d,0,771,440); button(d,'Cancel',225,790,78); button(d,'Save task',315,790,101,'primary');
   }
 }
-taskScreen(); taskScreen(true);
+tasksPage(); tasksPage(true);
 
-sheet('06-routines-study'); screen('06-routines-study');
-chrome('Routines & study'); heading('Routines & study','Repeat what matters. Space what you want to remember.');
-const routine=card(root,'Recurring activities manager',252,195,532,588);
-label(routine,'01   RECURRING ACTIVITIES',20,23); btn(routine,'New routine',394,13,118);
+sheet('06-routines-study'); screen('06-routines-study'); chrome('Routines');
+heading('Routines & study');
+const left=244, split=800, right=824, end=1416;
+text(root,'Recurring activities',left,158,'section'); button(root,'New routine',split-138,150,114);
+text(root,'Study plan',right,158,'section');
+vert(root,split,151,578);
 [
-  ['Morning review','Weekdays · 08:00–09:00','20 min',3],
-  ['Reading group','Every Sunday · 10:00–12:00','60 min',0],
-  ['Evening walk','Daily · 18:00–20:00','25 min',3],
-  ['Weekly reset','Every 7 days · 16:00–19:00','30 min',4],
-].forEach(([title,sub,dur,cat],i)=>{
-  const y=77+i*72; hline(routine,20,y,492);
-  rect(routine,title+' marker',20,y+19,3,32,categories[cat][1],null,2);
-  tx(routine,title,33,y+14,'sub'); detail(routine,sub,33,y+41); tx(routine,dur,426,y+28,'micro','muted');
+  ['Morning review','Weekdays','08:00–09:00','20 min'],
+  ['Reading group','Sunday','10:00–12:00','60 min'],
+  ['Evening walk','Daily','18:00–20:00','25 min'],
+  ['Weekly reset','Every 7 days','16:00–19:00','30 min'],
+].forEach(([title,repeat,hours,duration],i)=>{
+  const y=197+i*51;
+  if(!i)box(root,'Selected routine',left,y,split-left-24,51,'inset');
+  line(root,left,y,split-left-24);
+  text(root,title,left+10,y+8,'row'); meta(root,repeat+' · '+hours,left+10,y+28); meta(root,duration,split-34,y+19,'right');
 });
-hline(routine,20,365,492); label(routine,'EDIT ROUTINE',20,391);
-field(routine,'Repeat','Weekdays',20,420,210,true); field(routine,'Window','08:00–09:00',247,420,265);
-btn(routine,'Save routine',20,508,136,'primary'); btn(routine,'Remove',172,508,90);
-const study=card(root,'Spaced repetition builder',808,195,604,588);
-label(study,'02   STUDY PLAN BUILDER',20,23); tx(study,'Statistics practice',20,58,'section');
-field(study,'Project','Reading group',20,106,272,true); field(study,'Target date','Sun 11 Oct · 18:00',310,106,274);
-field(study,'Sessions','3',20,183,125); field(study,'Minutes per session','30',165,183,200); field(study,'Minimum gap','24 h',385,183,199);
-field(study,'Ideal spacing','48 h · 72 h',20,261,272); field(study,'Maximum gap','72 h',310,261,274);
-hline(study,20,345,564); label(study,'PROPOSED SESSION SPACING',20,367);
-[
-  ['01','Tue 06','Recall fundamentals'],['02','Thu 08','Practice retrieval'],['03','Sun 11','Consolidate'],
-].forEach(([i,date,title],j)=>{
-  const x=20+j*189; rect(study,'Session '+i,x,397,176,68,'select',null,4);
-  tx(study,i+'  /  '+date,x+10,406,'micro','primary'); tx(study,title,x+10,435,'detail');
+line(root,left,401,split-left-24); text(root,'Edit Morning review',left,426,'section');
+field(root,'Repeat','Weekdays',left,463,235,true); field(root,'Window','08:00–09:00',left+251,463,281);
+button(root,'Save routine',left,535,113,'primary'); button(root,'Remove',left+125,535,82);
+line(root,right,197,end-right);
+field(root,'Name','Statistics practice',right,220,286); field(root,'Project','Reading group',right+306,220,286,true);
+field(root,'Target date','Sun 11 Oct · 18:00',right,288,286); field(root,'Minutes per session','30 min',right+306,288,286);
+field(root,'Sessions','3',right,356,120); field(root,'Minimum gap','24 h',right+136,356,144);
+field(root,'Ideal spacing','48 h · 72 h',right+296,356,144); field(root,'Maximum gap','72 h',right+456,356,136);
+text(root,'Proposed sessions',right,445,'section');
+[['Tue 6','Recall fundamentals'],['Thu 8','Practice retrieval'],['Sun 11','Consolidate']].forEach(([day,title],i)=>{
+  const y=480+i*44; line(root,right,y,end-right); meta(root,day,right,y+13); text(root,title,right+104,y+12,'row');
 });
-btn(study,'Create study plan',414,508,170,'primary');
-footer(root,'Generated sessions appear in Calendar and can be logged from the block inspector.');
+line(root,right,612,end-right); button(root,'Create study plan',right,638,151,'primary');
 
 sheet('07-settings-states');
-function settingsScreen(name,index) {
-  screen(name,index); chrome('Settings','Workspace / Settings'); heading('Settings','Customize how your workspace plans the week.');
-  const prefs=card(root,'Planning preferences',252,193,644,569);
-  label(prefs,'PLANNING PREFERENCES',20,19);
-  const rows=[
-    ['Chronotype','Balanced · peak 10:30'],['Holistic 24-hour planning','Include sleep, meals and recovery.'],
-    ['Sustainable focus cap','Limit consecutive work to 120 minutes.'],['Sleep target','8 h 00 m'],
-    ['Ideal deep work session','75 min'],
-  ];
-  rows.forEach(([title,sub],i)=>{
-    const y=60+i*84; hline(prefs,20,y,604); tx(prefs,title,20,y+14,'sub'); detail(prefs,sub,20,y+44);
-    if(i===1||i===2) toggle(prefs,552,y+24,true);
-    else btn(prefs,'Change',522,y+18,102);
+function settings(overlay=false){
+  screen(overlay?'07b-command-palette':'07-settings-states',+overlay); chrome('Settings');
+  heading('Settings');
+  text(root,'Planning',244,153,'section'); text(root,'Blocked windows',955,153,'section');
+  button(root,'Add window',1310,145,106);
+  vert(root,927,145,578);
+  [
+    ['Chronotype','Balanced · peak at 10:30',false],
+    ['Holistic scheduling','Include sleep, meals and recovery',true],
+    ['Continuous focus limit','120 minutes',true],
+    ['Sleep target','8 hours',false],
+    ['Ideal focus session','75 minutes',false],
+  ].forEach(([s,sub,isSwitch],i)=>{
+    const y=191+i*64; line(root,244,y,659); text(root,s,244,y+12,'row'); meta(root,sub,244,y+34);
+    if(isSwitch)switchAt(root,867,y+22); else button(root,'Change',825,y+17,78);
   });
-  hline(prefs,20,481,604); detail(prefs,'Updates apply the next time you schedule.',20,509);
-  const blocks=card(root,'Blocked windows',920,193,492,298);
-  label(blocks,'BLOCKED WINDOWS',20,19); btn(blocks,'Add window',350,10,122);
-  [['Design group check-in','Mon 5 Oct · 11:30–12:00'],['Personal appointment','Wed 7 Oct · 15:00–15:45'],['Weekly review','Fri 9 Oct · 09:00–10:00']].forEach(([title,sub],i)=>{
-    const y=66+i*76; hline(blocks,20,y,452); tx(blocks,title,20,y+11,'strong'); detail(blocks,sub,20,y+38); btn(blocks,'Remove',380,y+14,92);
+  line(root,244,511,659);
+  [
+    ['Design group check-in','Mon 5 Oct · 11:30–12:00'],
+    ['Personal appointment','Wed 7 Oct · 15:00–15:45'],
+    ['Weekly review','Fri 9 Oct · 09:00–10:00'],
+  ].forEach(([s,sub],i)=>{
+    const y=191+i*64; line(root,955,y,461); text(root,s,955,y+12,'row'); meta(root,sub,955,y+34);
+    button(root,'Remove',1340,y+17,76);
   });
-  const data=card(root,'Local data',920,512,492,192);
-  label(data,'WORKSPACE DATA',20,20); detail(data,'Your workspace is stored on this device.',20,54);
-  btn(data,'Load sample week',20,94,168); btn(data,'Reset workspace',202,94,165);
-  detail(data,'Reset requires confirmation.',20,149);
-  footer(root,'Local workspace  /  Preferences apply to this device.');
+  line(root,955,383,461); text(root,'Workspace data',955,414,'section');
+  button(root,'Load sample week',955,449,140); button(root,'Reset workspace',1107,449,139);
+  if(!overlay)return;
+  box(root,'Modal scrim',0,0,1440,900,'ink').opacity=.38;
+  const modal=frame(root,'Quick actions dialog',443,201,554,407);
+  const surface=box(modal,'Dialog surface',0,0,554,407,'white','border',8);
+  surface.effects=[{type:'DROP_SHADOW',color:{r:0,g:0,b:0,a:.20},offset:{x:0,y:12},radius:27,spread:0,visible:true,blendMode:'NORMAL'}];
+  text(modal,'Quick actions',20,18,'title'); meta(modal,'Esc',534,23,'right');
+  box(modal,'Search field',20,62,514,36,'white','border',6); meta(modal,'Search commands or tasks…',30,73);
+  const commands=[['Auto-schedule','Shift A'],['Review a disruption','R'],['Create task','N'],['Go to Today','T'],['Open Calendar','C']];
+  commands.forEach(([s,key],i)=>{
+    const y=114+i*46;
+    if(!i)box(modal,'Current suggestion',20,y,514,43,'inset','border',6);
+    else line(modal,20,y,514);
+    text(modal,s,32,y+13,'row'); meta(modal,key,521,y+14,'right');
+  });
+  line(modal,20,355,514);
+  meta(modal,'↑ ↓  Navigate',20,373); meta(modal,'Return  Run',155,373); meta(modal,'Esc  Close',534,373,'right');
 }
-settingsScreen('07-settings-states',0);
-settingsScreen('07b-command-palette',1);
-const scrim=rect(root,'Modal backdrop',0,0,1440,900,'ink');
-scrim.opacity=.43;
-const commands=card(root,'Command palette dialog',411,166,618,502);
-commands.children[0].effects=[{type:'DROP_SHADOW',color:{r:0,g:0,b:0,a:.23},offset:{x:0,y:12},radius:30,spread:0,visible:true,blendMode:'NORMAL'}];
-tx(commands,'Quick actions',24,20,'section'); keycap(commands,'Esc',552,19,42);
-field(commands,'SEARCH COMMANDS','Type a command or search tasks…',24,71,570);
-label(commands,'SUGGESTED',24,158);
-[
-  ['Auto-schedule','Build a new weekly plan','⇧A'],['Review a disruption','Preview changes before applying','R'],
-  ['Create task','Add to your workspace','N'],['Go to today','Open Today & focus','T'],
-  ['Open calendar','Go to your current week','C'],
-].forEach(([name,desc,key],i)=>{
-  const y=181+i*52;
-  if(!i) rect(commands,'Keyboard selection',24,y,570,50,'select','primary',4);
-  else hline(commands,24,y,570);
-  tx(commands,name,36,y+8,'strong'); detail(commands,desc,36,y+28);
-  keycap(commands,key,key==='⇧A'?540:552,y+13,key==='⇧A'?42:30);
-});
-hline(commands,24,454,570);
-keycap(commands,'↑',24,465); keycap(commands,'↓',57,465); detail(commands,'Navigate',94,470);
-keycap(commands,'⌘↵',168,465,42); detail(commands,'Run',220,470);
-keycap(commands,'Esc',270,465,42); detail(commands,'Close',322,470);
+settings(); settings(true);
 
-screen('07c-overload-triage',2); chrome('Today','Today / Review disruption',true);
-heading('Review schedule changes','New fixed meeting on Monday, 5 October · 14:00–14:45');
-const warn=callout(root,'45 minutes need a new home','The meeting displaces one block and pushes a flexible task out. Nothing has been applied.',252,190,1160,'riskBg');
-badge(warn,'Conflict',1059,15,'risk',82);
-const comparison=card(root,'Proposed moves',252,294,802,484);
-label(comparison,'PROPOSED CHANGES',20,24); label(comparison,'BEFORE',393,77); label(comparison,'AFTER',579,77);
+function reviewHeader(name,index,blocked){
+  screen(name,index); chrome('Today',true);
+  heading(blocked?'Two fixed meetings overlap':'Review schedule changes','New meeting · Monday, 5 October · 14:00–14:45');
+}
+reviewHeader('07c-overload-triage',2,false);
+text(root,'Proposed schedule',244,164,'section');
+meta(root,'Before',678,207); meta(root,'After',824,207);
 [
-  ['Build homepage','Portfolio refresh','Mon 14:00','Mon 14:45','Move'],
-  ['Review type scale','Portfolio refresh','Mon 15:30','Tue 09:30','Defer'],
-].forEach(([name,sub,from,to,action],i)=>{
-  const y=105+i*78; hline(comparison,20,y,762); tx(comparison,name,20,y+16,'strong'); detail(comparison,sub,20,y+42);
-  tx(comparison,from,393,y+28,'micro','muted'); tx(comparison,to,579,y+28,'micro',action==='Defer'?'risk':'primary');
-  badge(comparison,action,704,y+23,action==='Defer'?'risk':'primary',64);
+  ['Build homepage','Move · Committed','Mon 14:00','Mon 14:45'],
+  ['Review type scale','Defer · Flexible','Mon 15:30','Tue 09:30'],
+].forEach(([s,kind,before,after],i)=>{
+  const y=230+i*63; line(root,244,y,760);
+  text(root,s,244,y+12,'row'); meta(root,kind,244,y+35);
+  meta(root,before,678,y+22); text(root,after,824,y+21,'row',i?'red':'ink');
 });
-  hline(comparison,20,261,762);
-  label(comparison,'2 unchanged',20,282); detail(comparison,'Lunch and Design group check-in stay protected.',123,281);
-  hline(comparison,20,318,762); tx(comparison,'Why defer?',20,335,'sub');
-  detail(comparison,'The homepage now fills the original slot. Tuesday puts this flexible task near peak alertness.',20,364);
-  detail(comparison,'Need it today? Monday at 16:30 keeps the deadline, but with less slack.',20,396);
-  btn(comparison,'Use Monday 16:30 instead',20,429,235);
-const decision=card(root,'Replan decision',1078,294,334,484);
-label(decision,'WHAT CHANGED',20,24); tx(decision,'1 move',20,58,'section'); tx(decision,'1 deferral',20,104,'section');
-hline(decision,20,155,294); tx(decision,'Protected',20,177,'sub');
-detail(decision,'Fixed meetings, sleep and recovery',20,212);
-tx(decision,'At risk',20,263,'sub','risk'); detail(decision,'Review type scale loses Monday slack.',20,298);
-btn(decision,'Apply changes',20,357,294,'primary'); btn(decision,'Keep original plan',20,407,294);
-footer(root,'If no feasible plan exists, show the blocking constraints and ask which flexible work may move.');
+line(root,244,356,760);
+text(root,'2 unchanged',244,374,'row'); meta(root,'Lunch, Design group check-in',388,375);
+line(root,244,410,760);
+text(root,'Why defer Review type scale?',244,438,'section');
+text(root,'Build homepage takes its slot. Tuesday at 09:30 is near your alertness peak.',244,468);
+meta(root,'Monday at 16:30 also meets the deadline, with less slack.',244,493);
+button(root,'Use Monday 16:30 instead',244,528,195);
+vert(root,1028,153,457);
+text(root,'Decision',1052,164,'section');
+pair(root,'Committed work moved','1 block',1052,1416,210);
+pair(root,'Flexible work deferred','1 block',1052,1416,243);
+line(root,1052,277,364);
+button(root,'Apply changes',1052,301,121,'primary');
+button(root,'Keep original plan',1185,301,145);
 
-screen('07d-replan-blocked',3); chrome('Today','Today / Review disruption',true);
-heading('No feasible plan yet','New fixed meeting on Monday, 5 October · 14:00–14:45');
-callout(root,'Two fixed meetings overlap','Ordo cannot move either commitment. Your existing schedule is unchanged.',252,190,1160,'riskBg');
-const conflict=card(root,'Blocking constraints',252,294,802,416);
-label(conflict,'BLOCKING CONSTRAINTS',20,22);
-[
-  ['Client review','Monday · 13:30–14:30','Existing'],
-  ['Stakeholder meeting','Monday · 14:00–14:45','New'],
-].forEach(([name,time,status],i)=>{
-  const y=62+i*73; hline(conflict,20,y,762); tx(conflict,name,20,y+14,'strong'); detail(conflict,time,20,y+40);
-  badge(conflict,status,688,y+20,i?'risk':'fixed',74);
-});
-const overlapX=200, minuteWidth=5.2;
-rect(conflict,'Shared interval',overlapX+30*minuteWidth,253,30*minuteWidth,64,'riskBg');
-['13:30','14:00','14:30','15:15'].forEach((time,i)=>{
-  const x=overlapX+[0,30,60,105][i]*minuteWidth;
-  const t=tx(conflict,time,x,234,'micro','muted'); t.x=x-t.width/2;
-  vline(conflict,x,253,65);
-});
-label(conflict,'Existing meeting',20,260); label(conflict,'New meeting',20,292);
-rect(conflict,'Existing commitment',overlapX,259,60*minuteWidth,17,'fixed',null,3);
-rect(conflict,'Conflicting meeting',overlapX+30*minuteWidth,291,45*minuteWidth,17,'risk',null,3);
-detail(conflict,'Overlap: 14:00–14:30',20,331);
-hline(conflict,20,361,762); label(conflict,'2 unchanged',20,377); detail(conflict,'Lunch and Design group check-in stay protected.',123,376);
-const fix=card(root,'Resolve conflict',1078,294,334,416);
-label(fix,'NEXT STEP',20,23); tx(fix,'Change the new meeting',20,57,'sub');
-detail(fix,'The current plan stays in place.',20,94);
-label(fix,'FIRST FREE SLOT · 45 MIN',20,146);
-btn(fix,'Use 14:30–15:15',20,173,294,'primary');
-detail(fix,'Moves the new meeting and previews again.',20,221);
-btn(fix,'Edit meeting time',20,270,294); btn(fix,'Cancel replan',20,320,294);
-footer(root,'No changes applied  /  Existing tasks, commitments and recovery remain scheduled.');
+reviewHeader('07d-replan-blocked',3,true);
+text(root,'Meeting overlap',244,164,'section');
+text(root,'The current plan is unchanged.',244,191);
+const origin=457, ppm=4.75;
+box(root,'Overlapping interval',origin+30*ppm,255,30*ppm,90,'task');
+for(const [i,s] of ['13:30','14:00','14:30','15:15'].entries()){
+  const x=origin+[0,30,60,105][i]*ppm;
+  text(root,s,x,230,'meta','secondary','center'); vert(root,x,250,99);
+}
+text(root,'Client review',244,269,'row'); meta(root,'Existing',244,290);
+text(root,'Stakeholder meeting',244,319,'row'); meta(root,'New',244,340);
+block(root,'13:30–14:30',origin,260,60*ppm,31,5);
+box(root,'New meeting conflict',origin+30*ppm,311,45*ppm,31,'white','red',6);
+text(root,'14:00–14:45',origin+30*ppm+7,318,'meta','red');
+text(root,'Overlap: 14:00–14:30',244,382,'row','red');
+line(root,244,418,760);
+text(root,'2 unchanged',244,437,'row'); meta(root,'Lunch, Design group check-in',388,438);
+vert(root,1028,153,457);
+text(root,'Next available slot',1052,164,'section');
+text(root,'14:30–15:15',1052,194,'title');
+meta(root,'Monday · 45 minutes',1052,227);
+button(root,'Use 14:30–15:15',1052,261,142,'primary');
+button(root,'Edit meeting',1206,261,106);
+button(root,'Cancel replan',1052,309,113);
 
-await figma.setCurrentPageAsync(page);
-first.remove();
-return 'Created seven native OpenPencil pages';
+await figma.setCurrentPageAsync(figma.root.children.find(p=>p.name==='03-today-focus'));
+initial.remove();
+return 'Created 14 native desktop frames on seven pages';
