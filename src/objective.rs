@@ -321,6 +321,15 @@ pub fn evaluate(
     schedule: &Schedule,
     baseline: Option<&Schedule>,
 ) -> ObjectiveVector {
+    evaluate_with_history(problem, schedule, baseline, None)
+}
+
+pub(crate) fn evaluate_with_history(
+    problem: &Problem,
+    schedule: &Schedule,
+    baseline: Option<&Schedule>,
+    history: Option<crate::workload::WorkHistory<'_>>,
+) -> ObjectiveVector {
     let plan = Plan::new(problem, schedule);
     let baseline = baseline.map(|s| Plan::new(problem, s));
     let mut result = ObjectiveVector::default();
@@ -455,15 +464,29 @@ pub fn evaluate(
     }
     let limits = problem.execution_profile.hard_constraints;
     if limits.active() {
-        let work: Vec<_> = timeline
+        let mut work: Vec<_> = timeline
             .iter()
             .filter_map(|&(s, e, i)| {
                 let task = &problem.tasks[i];
                 crate::workload::consumes_work(task).then(|| (s, e, crate::workload::exempt(task)))
             })
             .collect();
-        let audit = crate::workload::audit(problem, limits, &work);
-        result.hard_violations += audit.continuous_excess as f64 + audit.daily_excess as f64;
+        let (capacity, prior_excess) = if let Some(history) = history {
+            work.extend_from_slice(history.intervals);
+            work.sort_unstable();
+            (
+                history.capacity,
+                crate::workload::audit(history.capacity, limits, history.intervals),
+            )
+        } else {
+            (problem, crate::workload::WorkAudit::default())
+        };
+        let audit = crate::workload::audit(capacity, limits, &work);
+        result.hard_violations += audit
+            .continuous_excess
+            .saturating_sub(prior_excess.continuous_excess)
+            as f64
+            + audit.daily_excess.saturating_sub(prior_excess.daily_excess) as f64;
     }
     let physiology = problem.holistic.map(|profile| {
         forecast_timeline(

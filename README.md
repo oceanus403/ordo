@@ -2,18 +2,36 @@
 
 Ordo is an AGPL-3.0-only scheduling engine for a single person's calendar. It plans projects, recurring activities, and study sessions around deadlines, dependencies, and fixed commitments, then repairs the plan as conditions change.
 
+## Quick start
+
+```rust
+use ordo::{EngineConfig, OrdoEngine, scenarios::tight_zero_slack_bottleneck};
+
+fn main() -> Result<(), ordo::Conflict> {
+    // Replace the bundled fixture with a Problem for your own calendar.
+    let mut engine = OrdoEngine::new(tight_zero_slack_bottleneck(), EngineConfig::default());
+    let plan = engine.plan()?;
+    println!("Scheduled {} tasks", plan.schedule.tasks.len());
+    Ok(())
+}
+```
+
+During execution, pass actual intervals to `record_execution`, then use `apply_events_and_replan` for changes such as a new calendar block. Use `suggest_gap_dispatch` to find work that fits in an idle gap without displacing bookings or protected breaks. See the [engine lifecycle example](src/engine.rs) for the full sequence.
+
 ## Architecture
 
 The library targets Rust edition 2024 and supports Rust 1.100 and newer (`rust-version = "1.100"`). Development uses the latest stable toolchain without a patch pin; the current checks were verified on `rustc 1.100.1 (20ddd0171 2026-11-25)`.
 
-Ordo uses `good_lp` with HiGHS for mixed-integer linear programming (MILP), `rayon` for parallel search and Monte Carlo replay, and `rand`, `rand_distr`, and `statrs` for seeded randomness, duration distributions, and analytical normal probabilities. The library has nine modules in `src/`:
+Ordo uses `good_lp` with HiGHS for mixed-integer linear programming (MILP), `rayon` for parallel search and Monte Carlo replay, and `rand`, `rand_distr`, and `statrs` for seeded randomness, duration distributions, and analytical normal probabilities. The library's public modules are:
 
 | Module | Responsibility |
 |---|---|
+| [`engine`](src/engine.rs) | Stateful public API for planning, recording execution, adaptive replanning, and idle-gap dispatch. |
 | [`model`](src/model.rs) | Integer-minute tasks, calendars, dependencies, recurrence, study plans, and schedules. |
 | [`propagate`](src/propagate.rs) | Temporal bounds, calendar projection, and infeasibility diagnostics. |
 | [`uncertainty`](src/uncertainty.rs) | Duration sampling, critical-chain buffers, analytical risk, and stochastic replay. |
 | [`objective`](src/objective.rs) | Hard-constraint validation, multi-objective scoring, and a bounded Pareto archive. |
+| [`physiology`](src/physiology.rs) | Sleep debt, circadian alignment, meals, fatigue, and expected productivity. |
 | [`milp`](src/milp.rs) | HiGHS-backed disjunctive scheduling and fix-and-optimize windows. |
 | [`solver`](src/solver.rs) | Parallel constructive heuristics, adaptive search, and exact subset refinement. |
 | [`reschedule`](src/reschedule.rs) | Event application, history preservation, and right-shift or adaptive repair. |
@@ -338,6 +356,6 @@ On the original cohort, Balanced improved from 156 to 177 on-time completions an
 
 ## Production-Readiness & Validation Summary
 
-- **Toolchain and checks:** Rust 1.100+ (verified on 1.100.1), 118 active release tests passing (88 library and 30 integration; five opt-in integration studies excluded), zero Clippy warnings with `-D warnings`, and a successful release build of `ordo-bench`.
+- **Toolchain and checks:** Rust 1.100+ (verified on 1.100.1), 92 library tests, 30 integration tests, and 2 rustdoc examples passing in release mode (five opt-in integration studies excluded), with zero Clippy warnings under `-D warnings`.
 - **Six benchmark study modes:** `--generalization` (unseen workloads and disruptions), `--ablation` (component and hindsight comparisons), `--factorial` (policy and interaction comparisons), `--sustainable` (hard work limits), `--holistic` (seven-day personal scheduling), and `--closed-loop` (14-day execution and replanning). Run without a flag for the default solver comparisons, or use `--inspect-schedules` for placement diagnostics.
 - **Scope:** These checks support correctness on the tested fixtures, not a general production-readiness guarantee. The online deadline gap, heuristic hindsight, and simulated physiology still limit what the results establish.

@@ -7,6 +7,12 @@ use std::collections::HashMap;
 /// A work interval and whether its task is fixed or locked.
 pub(crate) type Work = (Minute, Minute, bool);
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorkHistory<'a> {
+    pub capacity: &'a Problem,
+    pub intervals: &'a [Work],
+}
+
 #[derive(Clone, Copy, Default)]
 struct Streak {
     start: Minute,
@@ -115,6 +121,18 @@ pub(crate) fn slots(
     minimum: Minute,
     reverse: bool,
 ) -> Calendar {
+    slots_with_capacity(problem, problem, free, sorted, range, minimum, reverse)
+}
+
+pub(crate) fn slots_with_capacity(
+    problem: &Problem,
+    capacity: &Problem,
+    free: &Calendar,
+    sorted: &[Work],
+    range: TimeWindow,
+    minimum: Minute,
+    reverse: bool,
+) -> Calendar {
     let minimum = minimum.max(1);
     let limits = problem.execution_profile.hard_constraints;
     let gap = limits.recovery_gap();
@@ -138,7 +156,7 @@ pub(crate) fn slots(
     for (day, s, e) in day_windows {
         let total = used.entry(day).or_default();
         let mut budget = limits.daily_ratio().map_or(Minute::MAX, |ratio| {
-            quota(problem, ratio, day).saturating_sub(*total).max(0)
+            quota(capacity, ratio, day).saturating_sub(*total).max(0)
         });
         let mut start = i128::from(s);
         let mut end = i128::from(e);

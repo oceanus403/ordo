@@ -5,8 +5,7 @@ use crate::model::{
 };
 use crate::objective::{
     Fatigue, ObjectiveVector, ObjectiveWeights, ParetoArchive, attention_switch, cognitive_load,
-    daily_capacity, daily_cost, each_day, evaluate, fragmentation, misses_work_deadline,
-    risk_weight,
+    daily_capacity, daily_cost, each_day, fragmentation, misses_work_deadline, risk_weight,
 };
 use crate::physiology::forecast_timeline;
 use crate::propagate::{Conflict, PropagationResult, TimeBounds, propagate};
@@ -123,6 +122,7 @@ struct Engine<'a> {
     immovable: Vec<bool>,
     protection: Vec<ProtectionTier>,
     mean_duration: f64,
+    history: Option<crate::workload::WorkHistory<'a>>,
 }
 
 #[derive(Default)]
@@ -192,6 +192,7 @@ impl<'a> Engine<'a> {
             }
         }
         Self {
+            history: None,
             problem,
             bounds,
             ids,
@@ -340,6 +341,9 @@ impl<'a> Engine<'a> {
                 })
             })
             .collect();
+        if let Some(history) = self.history {
+            work.extend_from_slice(history.intervals);
+        }
         work.sort_unstable();
         work
     }
@@ -348,12 +352,16 @@ impl<'a> Engine<'a> {
         let mut combined = work.to_vec();
         combined.extend(candidate.chunks.iter().map(|c| (c.start, c.end, false)));
         combined.sort_unstable();
-        let audit = crate::workload::audit(
-            self.problem,
-            self.problem.execution_profile.hard_constraints,
-            &combined,
-        );
-        audit.continuous_excess == 0 && audit.daily_excess == 0
+        let limits = self.problem.execution_profile.hard_constraints;
+        let capacity = self.history.map_or(self.problem, |h| h.capacity);
+        let audit = crate::workload::audit(capacity, limits, &combined);
+        let prior = self
+            .history
+            .map_or_else(crate::workload::WorkAudit::default, |h| {
+                crate::workload::audit(capacity, limits, h.intervals)
+            });
+        audit.continuous_excess <= prior.continuous_excess
+            && audit.daily_excess <= prior.daily_excess
     }
 
     fn limits(&self, i: usize, layout: &Layout, floor: Option<Minute>) -> Option<TimeBounds> {
@@ -585,8 +593,9 @@ impl<'a> Engine<'a> {
                 SplitPolicy::Preemptible { min_chunk, .. } => min_chunk,
             };
             for reverse in [false, true] {
-                let paced = crate::workload::slots(
+                let paced = crate::workload::slots_with_capacity(
                     self.problem,
+                    self.history.map_or(self.problem, |h| h.capacity),
                     free,
                     work,
                     TimeWindow {
@@ -1167,7 +1176,12 @@ impl<'a> Engine<'a> {
         let schedule = Schedule {
             tasks: layout.iter().flatten().cloned().collect(),
         };
-        let obj = evaluate(self.problem, &schedule, self.baseline);
+        let obj = crate::objective::evaluate_with_history(
+            self.problem,
+            &schedule,
+            self.baseline,
+            self.history,
+        );
         (schedule, obj)
     }
 }
@@ -2047,9 +2061,19 @@ pub(crate) fn solve_with_warm_start(
     config: &SolverConfig,
     warm_start: Option<&Schedule>,
 ) -> Result<SolveResult, Conflict> {
+    solve_with_history(problem, config, warm_start, None)
+}
+
+pub(crate) fn solve_with_history(
+    problem: &Problem,
+    config: &SolverConfig,
+    warm_start: Option<&Schedule>,
+    history: Option<crate::workload::WorkHistory<'_>>,
+) -> Result<SolveResult, Conflict> {
     let budget = Budget::new(config.time_budget_ms);
     let propagation = propagate(problem)?;
-    let engine = Engine::new(problem, &propagation, config.baseline.as_ref());
+    let mut engine = Engine::new(problem, &propagation, config.baseline.as_ref());
+    engine.history = history;
     let primary = &config.weights;
     let anchors = engine.anchors(primary)?;
     let eligible = movable(&engine);
@@ -2382,7 +2406,8 @@ fn refine_milp(
         exact_set,
         ..
     } = search;
-    if exact_set.is_empty()
+    if engine.history.is_some()
+        || exact_set.is_empty()
         || engine
             .problem
             .tasks
@@ -2672,6 +2697,7 @@ mod tests {
     use crate::model::{
         ContextTag, Deadline, Dependency, DurationDist, EnergySlot, StudyPlan, StudyPlanId,
     };
+    use crate::objective::evaluate;
 
     #[test]
     fn elastic_sleep_move_pays_down_debt_and_improves_next_day_work() {
