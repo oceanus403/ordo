@@ -4,14 +4,13 @@
   import type { ScheduledBlock } from '../lib/types';
   import { store } from '../lib/store.svelte';
   import {
-    DAY_FULL_NAMES,
     DAY_MIN,
     dayOf,
-    expectedPertMinutes,
+    workspaceDate,
     formatClock,
-    formatDuration,
     formatRange,
     makeMinute,
+    parseClockToMinutes,
     minuteOfDay,
   } from '../lib/time';
 
@@ -19,18 +18,47 @@
   const phys = $derived(ws?.physiology);
   const currentDay = $derived(ws ? dayOf(ws.settings.current_time) : 0);
 
+  const localDate = $derived(workspaceDate(currentDay));
+  const gap = $derived(store.gapDispatch &&
+    dayOf(store.gapDispatch.recommended_start) === currentDay ? store.gapDispatch : null);
+
   const todayBlocks = $derived(
-    (ws?.schedule ?? []).filter((b) => dayOf(b.start) === currentDay),
+    (ws?.schedule ?? []).filter((b) => dayOf(b.start) === currentDay).sort((a, b) => a.start - b.start),
   );
 
   const pendingTasks = $derived(
     (ws?.tasks ?? []).filter((t) => !t.completed),
   );
 
+  const timeline = $derived.by(() => {
+    const entries = todayBlocks.map((block) => ({
+      id: block.id, start: block.start, end: block.end, title: block.title,
+      block, suggested: gap?.task_id === block.task_id && gap?.recommended_start === block.start,
+    }));
+    if (gap && !entries.some((entry) => entry.start < gap.recommended_end && entry.end > gap.recommended_start)) {
+      return [...entries, { id: 'suggested-gap', start: gap.recommended_start, end: gap.recommended_end,
+        title: gap.task_name, block: null, suggested: true }].sort((a, b) => a.start - b.start);
+    }
+    return entries;
+  });
+
+  function alertnessTint(value: number) {
+    return value >= .85 ? '#A8A8A4' : value >= .75 ? '#D4D4D0' : '#E4E4E0';
+  }
+
+  function minutesLabel(value: number) {
+    return Math.round(value) + ' min';
+  }
+
   // Active session logger state
   let selectedTaskId = $state<number>(0);
   let logMinutes = $state(45);
   let overrunMinutes = $state(0);
+  let showProgress = $state(false);
+  let focusStart = $state<number | null>(null);
+  const selectedTask = $derived(pendingTasks.find((task) => task.id === selectedTaskId));
+  const sessionMinutes = $derived((logMinutes || 0) + (overrunMinutes || 0));
+  const sessionEnd = $derived((focusStart ?? ws?.settings.current_time ?? 0) + sessionMinutes);
 
   $effect(() => {
     const gap = store.gapDispatch;
@@ -48,9 +76,12 @@
     const timer = window.setInterval(() => { nowTick = Date.now(); }, 250);
     return () => window.clearInterval(timer);
   });
-  function resetTimer() { intervalStart = null; elapsed = 0; }
+  function resetTimer() { intervalStart = null; elapsed = 0; focusStart = null; }
   function toggleTimer() {
-    if (intervalStart === null) intervalStart = nowTick = Date.now();
+    if (intervalStart === null) {
+      focusStart ??= ws?.settings.current_time ?? 0;
+      intervalStart = nowTick = Date.now();
+    }
     else { elapsed += Math.floor((Date.now() - intervalStart) / 1000); intervalStart = null; }
   }
   function timerText(value: number) {
@@ -58,7 +89,8 @@
   }
 
   // Dynamic replan state
-  let replanMode = $state<'urgent_task' | 'sudden_meeting'>('urgent_task');
+  let replanMode = $state<'urgent_task' | 'sudden_meeting'>('sudden_meeting');
+  let showReplan = $state(false);
   let urgentName = $state('');
   let urgentDuration = $state(45);
   let urgentDeadlineTime = $state('17:00');
@@ -66,8 +98,8 @@
   let urgentLoad = $state(0.8);
 
   let meetingTitle = $state('');
-  let meetingStart = $state('13:30');
-  let meetingEnd = $state('14:15');
+  let meetingStart = $state('14:00');
+  let meetingEnd = $state('14:45');
   let blocked = $state<{ title: string; start: number; end: number; conflicts: ScheduledBlock[]; alternative: number | null } | null>(null);
   const unplaced = $derived(pendingTasks.filter((task) => task.deadline !== null &&
     !ws?.schedule.some((block) => block.task_id === task.id)));
@@ -80,6 +112,7 @@
     blocked = null;
     await store.dynamicReplan({ kind: 'sudden_meeting', title, start, end });
     meetingTitle = '';
+    showReplan = false;
   }
 
   function focusGapTask() {
@@ -92,7 +125,7 @@
 
   async function submitExecution(completed: boolean) {
     if (!ws || !selectedTaskId || !logMinutes) return;
-    const now = ws.settings.current_time;
+    const now = focusStart ?? ws.settings.current_time;
     await store.recordExecution({
       task_id: selectedTaskId,
       start: now,
@@ -103,6 +136,7 @@
     });
     resetTimer();
     overrunMinutes = 0;
+    showProgress = false;
   }
 
   async function submitReplan(event: SubmitEvent) {
@@ -119,6 +153,7 @@
         cognitive_load: urgentLoad,
       });
       urgentName = '';
+      showReplan = false;
     } else {
       if (!meetingTitle.trim()) return;
       const start = makeMinute(currentDay, meetingStart);
@@ -143,66 +178,98 @@
 
 {#if ws && phys}
   <div class="grid lg:grid-cols-[minmax(0,1fr)_296px]">
-    <div class="min-w-0 lg:pr-6">
-      <h1 aria-label="Today & Focus" class="page-title">{DAY_FULL_NAMES[currentDay]}</h1>
-      <p class="mt-1 text-xs text-ink-3">Today · {formatClock(minuteOfDay(ws.settings.current_time))}</p>
+    <div class="min-w-0 lg:pr-[24px]">
+      <h1 aria-label="Today & Focus" class="page-title">{localDate.toLocaleDateString('en-GB', { weekday: 'long' })}, {localDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}</h1>
+      <p class="mt-[4px] text-xs leading-[15px] text-ink-3">Today</p>
       {#if ws.tasks.length === 0}
         <h2 class="section-title mt-12">Your day is open</h2>
         <button type="button" class="button primary mt-3" onclick={() => { store.editTaskRequest = {}; store.setView('tasks'); }}>Create first task</button>
       {:else}
         {#if pendingTasks.length}
-          <section class="mt-5 bg-muted p-3.5" aria-labelledby="focus-title">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <h2 id="focus-title" class="section-title">Focus session</h2>
-              <span class="text-xs text-ink-3">Elapsed {timerText(seconds)} / {timerText(((logMinutes || 0) + (overrunMinutes || 0)) * 60)}</span>
+          <section class="mt-[26px] rounded-[8px] bg-muted px-[20px] py-[16px]" aria-labelledby="focus-title">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 text-xs leading-[15px] text-ink-3">
+              <h2 id="focus-title">Focus session</h2>
+              <span>Elapsed {timerText(seconds)} / {timerText(sessionMinutes * 60)} · ends {formatClock(sessionEnd)}</span>
             </div>
-            <div class="mt-2 flex flex-wrap items-end gap-2">
-              <label class="min-w-[160px] flex-1">
-                <span class="sr-only">Active task</span>
-                <select class="h-[30px] w-full rounded-md border border-line-strong bg-white px-2" bind:value={selectedTaskId} onchange={resetTimer}>
-                  {#each pendingTasks as task}
-                    <option value={task.id}>{task.name} ({formatDuration(task.progress_done)} / {formatDuration(expectedPertMinutes(task.duration))})</option>
-                  {/each}
-                </select>
-              </label>
-              <button class="button" type="button" onclick={toggleTimer}>{intervalStart !== null ? 'Pause' : elapsed ? 'Resume' : 'Start'}</button>
-              <button class="button" type="button" onclick={() => overrunMinutes = Math.min(180, (overrunMinutes || 0) + 15)}>+15m</button>
-              <button class="button primary" type="button" disabled={store.busy || !logMinutes} onclick={() => submitExecution(true)}>Done</button>
+            <div class="mt-[5px] flex flex-wrap items-center justify-between gap-[8px]">
+              {#if pendingTasks.length > 1}
+                <label class="min-w-0 flex-1">
+                  <span class="sr-only">Active task</span>
+                  <select class="max-w-full truncate rounded-sm bg-transparent text-lg font-semibold hover:bg-hover" bind:value={selectedTaskId} onchange={resetTimer}>
+                    {#each pendingTasks as task (task.id)}
+                      <option value={task.id}>{task.name}</option>
+                    {/each}
+                  </select>
+                </label>
+              {:else}
+                <p class="section-title">{selectedTask?.name}</p>
+              {/if}
+              <div class="ml-auto flex gap-[8px]">
+                <button class="button min-w-[64px]" type="button" onclick={toggleTimer}>{intervalStart !== null ? 'Pause' : elapsed ? 'Resume' : 'Start'}</button>
+                <button class="button min-w-[64px]" type="button" onclick={() => overrunMinutes = Math.min(180, (overrunMinutes || 0) + 15)}>+15m</button>
+                <button class="button primary min-w-[74px]" type="button" disabled={store.busy || !logMinutes} onclick={() => submitExecution(true)}>Done</button>
+              </div>
             </div>
-            <div class="mt-2 flex flex-wrap items-end gap-2">
+          </section>
+          <div class="relative">
+            <button type="button" class="absolute right-0 top-1 rounded-sm text-xs text-ink-3 hover:underline" aria-expanded={showProgress} aria-controls="custom-progress" onclick={() => showProgress = !showProgress}>Log custom progress</button>
+            <div id="custom-progress" hidden={!showProgress} class="flex flex-wrap items-end gap-2 pt-7">
               <label class="grid gap-1 text-xs text-ink-3">Effective effort (min)
-                <input type="number" min="5" max="240" bind:value={logMinutes} class="h-[30px] w-28 rounded-md border border-line-strong bg-white px-2 text-ink" />
+                <input type="number" min="5" max="240" bind:value={logMinutes} class="focus-field w-28" />
               </label>
               <label class="grid gap-1 text-xs text-ink-3">Overrun (min)
-                <input type="number" min="0" max="180" bind:value={overrunMinutes} class="h-[30px] w-24 rounded-md border border-line-strong bg-white px-2 text-ink" />
+                <input type="number" min="0" max="180" bind:value={overrunMinutes} class="focus-field w-24" />
               </label>
               <button class="button" type="button" disabled={store.busy || !logMinutes} onclick={() => submitExecution(false)}>Log Progress</button>
             </div>
-          </section>
+          </div>
         {/if}
-        <section class="flex flex-wrap items-center gap-4 border-b border-line py-5">
-          <h2 class="section-title">Next up</h2>
-          {#if store.gapDispatch}
+        <section class="flex flex-wrap items-start gap-x-[16px] gap-y-2 border-b border-line pb-[20px] pt-[30px]">
+          <h2 class="section-title min-w-[72px]">Next up</h2>
+          {#if gap}
             <div class="flex-1">
-              <p class="font-medium">{store.gapDispatch.task_name}</p>
-              <p class="text-xs text-ink-3">{formatRange(store.gapDispatch.recommended_start, store.gapDispatch.recommended_end)} · {formatDuration(store.gapDispatch.duration_min)}</p>
+              <p class="font-medium">{gap.task_name}</p>
+              <p class="mt-1 text-xs text-ink-3">{formatRange(gap.recommended_start, gap.recommended_end)} · {minutesLabel(gap.duration_min)}</p>
             </div>
-            <button type="button" class="button" onclick={focusGapTask}>Use this gap</button>
+            <button type="button" class="button min-w-[110px]" onclick={focusGapTask}>Use this gap</button>
           {:else}<p class="text-xs text-ink-3">No available gap</p>{/if}
         </section>
-        <h2 class="section-title mb-2 mt-5">Timeline</h2>
-        <ul class="divide-y divide-line border-y border-line" aria-label="Timeline">
-          {#each todayBlocks as block (block.id)}
-            <li>
-              <button type="button" class="grid min-h-11 w-full grid-cols-[58px_3px_minmax(0,1fr)_auto] items-center gap-2 text-left hover:bg-muted" onclick={() => store.inspectBlock(block)}>
-                <span class="text-xs text-ink-3">{formatClock(minuteOfDay(block.start))}</span>
-                <span class="h-full bg-ink" title="Estimated circadian alertness" style:opacity={circadianAlertness(ws.settings.chronotype, minuteOfDay(block.start))}></span>
-                <span class="min-w-0 py-2"><span class="block truncate font-medium">{block.title}</span><span class="text-xs text-ink-3">{formatDuration(block.end-block.start)} · {block.protection}</span></span>
-                <span class="pr-2 text-xs text-ink-3">{block.completed ? 'Done' : block.kind === 'Blocked' || block.kind === 'Meeting' ? 'Fixed' : 'Planned'}</span>
-              </button>
-            </li>
-          {:else}<li class="py-4 text-xs text-ink-3">Nothing scheduled today</li>{/each}
-        </ul>
+        <div class="overflow-x-auto">
+          <table class="timeline w-full min-w-[490px] table-fixed text-left">
+            <colgroup><col class="w-[76px]" /><col /><col class="w-[84px]" /><col class="w-[25%]" /></colgroup>
+            <thead>
+              <tr class="h-[54px] border-b border-line align-middle">
+                <th scope="col"><h2 class="section-title">Timeline</h2></th>
+                <th scope="col" class="pl-[18px] text-xs font-normal text-ink-3">Alertness</th>
+                <th scope="col" class="text-right text-xs font-normal text-ink-3">Protection</th>
+                <th scope="col" class="pr-3 text-right text-xs font-normal text-ink-3">Status</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-line border-b border-line">
+              {#each timeline as { id, start, end, title, block, suggested } (id)}
+                {@const inProgress = !!block && !block.completed && start <= (focusStart ?? ws.settings.current_time) && end > (focusStart ?? ws.settings.current_time) && (focusStart === null ? block.kind === 'Task' : block.task_id === selectedTaskId)}
+                {@const tier = block?.kind === 'Meeting' || block?.kind === 'Blocked' ? 'Fixed' : block?.protection ?? 'Flexible'}
+                {@const status = block?.completed || end <= ws.settings.current_time ? 'Done' : inProgress ? 'In progress' : suggested ? 'Suggested' : tier === 'Essential' ? 'Protected' : 'Upcoming'}
+                {@const alertness = circadianAlertness(ws.settings.chronotype, minuteOfDay(start))}
+                <tr>
+                  <td class="h-[48px] text-xs text-ink-3">{formatClock(start)}</td>
+                  <td class="relative pl-[18px]">
+                    <span class="absolute inset-y-0 left-0 w-0.5" style:background={alertnessTint(alertness)} title={'Estimated alertness: ' + Math.round(alertness * 100) + '%'}></span>
+                    <span class="sr-only">Estimated alertness: {Math.round(alertness * 100)}%</span>
+                    <button type="button" class="flex h-[36px] w-full items-center justify-between gap-2 rounded-md border border-transparent px-[10px] text-left hover:bg-muted"
+                      class:bg-muted={inProgress} class:flexible-row={!inProgress && (tier === 'Flexible' || suggested)}
+                      onclick={() => block ? store.inspectBlock(block) : focusGapTask()}>
+                      <span class="truncate font-medium" title={title}>{title}</span>
+                      <span class="shrink-0 text-xs text-ink-3">{minutesLabel(end - start)}</span>
+                    </button>
+                  </td>
+                  <td class="text-right text-xs text-ink-3">{tier}</td>
+                  <td class="pr-3 text-right text-xs text-ink-3">{status}</td>
+                </tr>
+              {:else}<tr><td colspan="4" class="py-4 text-xs text-ink-3">Nothing scheduled today</td></tr>{/each}
+            </tbody>
+          </table>
+        </div>
         {#if ws.last_scheduled_at !== null && unplaced.length}
           <section class="mt-5" aria-labelledby="triage-title">
             <h2 class="section-title" id="triage-title">Review unscheduled tasks</h2>
@@ -218,47 +285,36 @@
         {/if}
       {/if}
     </div>
-    <aside class="mt-6 border-t border-line pt-4 lg:mt-0 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-1" aria-labelledby="readiness-title">
+    <aside class="mt-6 border-t border-line pt-4 lg:mt-0 lg:relative lg:border-t-0 lg:pl-[24px] lg:pt-[5px] lg:before:absolute lg:before:inset-y-[-22px] lg:before:left-0 lg:before:border-l lg:before:border-line" aria-labelledby="readiness-title">
       <h2 id="readiness-title" class="section-title">Readiness</h2>
       {#if ws.tasks.length === 0}<p class="mt-3 text-xs text-ink-3">No plan yet</p>
       {:else}
-        <dl class="my-3 divide-y divide-line border-y border-line">
-          {#each [['Sleep debt',formatDuration(phys.sleep_debt_min)],['Circadian alertness',Math.round(phys.circadian_alertness*100)+'%'],['Duration bias',phys.bias_factor.toFixed(2)+'×'],['Essential protection',phys.essential_protected ? 'Protected' : 'Strained']] as [name,value]}
-            <div class="flex justify-between gap-3 py-2.5"><dt class="text-xs text-ink-3">{name}</dt><dd>{value}</dd></div>
+        <dl class="mt-[17px] divide-y divide-line border-y border-line">
+          {#each [['Sleep debt',minutesLabel(phys.sleep_debt_min)],['Circadian alertness',Math.round(phys.circadian_alertness*100)+'%'],['Duration bias',phys.bias_factor.toFixed(2)+'×']] as [name,value]}
+            <div class="flex min-h-[44px] items-center justify-between gap-3"><dt class="text-xs text-ink-3">{name}</dt><dd>{value}</dd></div>
           {/each}
         </dl>
-        <!-- Dynamic Replan -->
-        <section
-          aria-labelledby="replan-heading"
-          class="border-t border-line pt-4"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="replan-heading" class="font-mono text-xs font-semibold text-ink-3">
-              Quick replan
-            </h2>
-            <div class="inline-flex rounded-lg border border-line bg-canvas p-0.5" role="group" aria-label="Replan type">
-              <button
-                type="button"
-                onclick={() => (replanMode = 'urgent_task')}
-                class="rounded-md px-2.5 py-1 text-xs font-medium {replanMode === 'urgent_task'
-                  ? 'bg-surface text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'}"
-              >
-                Urgent Task
-              </button>
-              <button
-                type="button"
-                onclick={() => (replanMode = 'sudden_meeting')}
-                class="rounded-md px-2.5 py-1 text-xs font-medium {replanMode === 'sudden_meeting'
-                  ? 'bg-surface text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'}"
-              >
-                Sudden Meeting
-              </button>
-            </div>
+        <section aria-labelledby="replan-heading" class="mt-[27px]">
+          <h2 id="replan-heading" class="section-title">Quick replan</h2>
+          <label class="mt-[11px] grid gap-[4px] text-xs text-ink-3">
+            Disruption
+            <select class="focus-field w-full" bind:value={replanMode} onchange={() => showReplan = false}>
+              <option value="sudden_meeting">Fixed meeting</option>
+              <option value="urgent_task">Urgent task</option>
+            </select>
+          </label>
+          <div class="mt-[14px]">
+            <label for="replan-window" class="mb-1 block text-xs text-ink-3">Window</label>
+            <button id="replan-window" type="button" class="focus-field w-full text-left" aria-expanded={showReplan} aria-controls="replan-form" onclick={() => showReplan = !showReplan}>
+              {replanMode === 'sudden_meeting'
+                ? 'Today · ' + formatRange(parseClockToMinutes(meetingStart), parseClockToMinutes(meetingEnd))
+                : 'Today · due ' + urgentDeadlineTime}
+            </button>
           </div>
-
-          <form onsubmit={submitReplan} class="mt-4 space-y-3">
+          {#if !showReplan}
+            <button type="button" class="button mt-[18px] w-full" aria-expanded="false" aria-controls="replan-form" onclick={() => showReplan = true}>Review changes</button>
+          {/if}
+          <form id="replan-form" hidden={!showReplan} onsubmit={submitReplan} class="mt-4 space-y-3">
             {#if replanMode === 'urgent_task'}
               <div>
                 <label for="urgent-name" class="block text-xs font-medium text-ink-2">
@@ -270,11 +326,11 @@
                   required
                   placeholder="Hotfix solver regression"
                   bind:value={urgentName}
-                  class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-ink"
+                  class="focus-field mt-1 w-full"
                 />
               </div>
 
-              <div class="grid grid-cols-1 gap-3 grid-cols-2">
+              <div class="grid grid-cols-2 gap-3">
                 <div>
                   <label for="urgent-dur" class="block text-xs font-medium text-ink-2">
                     Duration (min)
@@ -286,7 +342,7 @@
                     max="240"
                     step="15"
                     bind:value={urgentDuration}
-                    class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 font-mono text-sm text-ink tabular-nums"
+                    class="focus-field mt-1 w-full"
                   />
                 </div>
                 <div>
@@ -297,7 +353,7 @@
                     id="urgent-dead"
                     type="time"
                     bind:value={urgentDeadlineTime}
-                    class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 font-mono text-sm text-ink tabular-nums"
+                    class="focus-field mt-1 w-full"
                   />
                 </div>
                 <div>
@@ -307,7 +363,7 @@
                   <select
                     id="urgent-proj"
                     bind:value={urgentProjectId}
-                    class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-ink"
+                    class="focus-field mt-1 w-full"
                   >
                     <option value={null}>None</option>
                     {#each ws.projects as proj}
@@ -327,7 +383,7 @@
                   required
                   placeholder="Unplanned sync"
                   bind:value={meetingTitle}
-                  class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-ink"
+                  class="focus-field mt-1 w-full"
                 />
               </div>
 
@@ -340,7 +396,7 @@
                     id="meet-start"
                     type="time"
                     bind:value={meetingStart}
-                    class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 font-mono text-sm text-ink tabular-nums"
+                    class="focus-field mt-1 w-full"
                   />
                 </div>
                 <div>
@@ -351,13 +407,14 @@
                     id="meet-end"
                     type="time"
                     bind:value={meetingEnd}
-                    class="mt-1 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 font-mono text-sm text-ink tabular-nums"
+                    class="focus-field mt-1 w-full"
                   />
                 </div>
               </div>
             {/if}
 
-            <div class="flex justify-end pt-1">
+            <div class="flex gap-2 pt-1">
+              <button type="button" class="button" onclick={() => showReplan = false}>Cancel</button>
               <button
                 type="submit"
                 disabled={store.busy}
@@ -397,3 +454,17 @@
     </div>
   </div>
 {/if}
+
+<style>
+  [hidden] { display: none; }
+  .focus-field {
+    height: 30px;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 6px;
+    background: white;
+    padding-inline: 9px;
+    color: var(--color-ink);
+    font-size: 13px;
+  }
+  .flexible-row { border: 1px dashed #d4d4d0; }
+</style>

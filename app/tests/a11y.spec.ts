@@ -91,10 +91,19 @@ test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
     await page.getByRole('button', { name: 'Load Sample Week' }).click();
 
     // Log progress in Session Execution Logger
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+    await page.getByRole('button', { name: '+15m' }).click();
+    await expect(page.getByText(/Elapsed .* \/ 60:00 · ends/)).toBeVisible();
+    await page.getByRole('button', { name: 'Pause' }).click();
+    await expect(page.getByRole('button', { name: 'Log Progress' })).toBeHidden();
+    await page.getByRole('button', { name: 'Log custom progress' }).click();
     await page.getByRole('button', { name: 'Log Progress' }).click();
     await expect(page.getByRole('status')).toContainText('Progress logged');
 
     // Dynamic Replan with an urgent task
+    await page.getByLabel('Disruption').selectOption('urgent_task');
+    await page.getByRole('button', { name: 'Review changes' }).click();
     await page.getByLabel('Task Title').fill('Verify MILP warm-start');
     await page.getByRole('button', { name: 'Replan Schedule' }).click();
     await expect(page.getByRole('status')).toContainText('Schedule replanned');
@@ -137,7 +146,8 @@ test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
   test('A conflicting fixed meeting can be dismissed or moved to the suggested slot', async ({ page }) => {
     await page.goto('/');
     await page.getByRole('button', { name: 'Load Sample Week' }).click();
-    await page.getByRole('button', { name: 'Sudden Meeting' }).click();
+    await expect(page.getByLabel('Disruption')).toHaveValue('sudden_meeting');
+    await page.getByRole('button', { name: 'Review changes' }).click();
     await page.getByLabel('Meeting Title').fill('Project sync');
     await page.getByLabel('Start', { exact: true }).fill('11:15');
     await page.getByLabel('End', { exact: true }).fill('11:30');
@@ -151,5 +161,24 @@ test.describe('Ordo WCAG 2.1 AA accessibility & interactive flows', () => {
     await dialog.getByRole('button', { name: /^Use \d{2}:\d{2}/ }).click();
     await expect(dialog).toBeHidden();
     await expect(page.getByRole('status')).toContainText('Schedule replanned');
+  });
+
+  test('Calendar navigation preserves the planning week and labels short events without clipping', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Load Sample Week' }).click();
+    await page.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Calendar' }).click();
+    const calendar = page.getByRole('heading', { name: 'Calendar' });
+    const weekLabel = await calendar.textContent();
+    const breakfast = page.locator('[aria-label="Mon schedule"]').getByRole('button', { name: /^Breakfast/ });
+    await expect(breakfast).toBeVisible();
+    expect(await breakfast.evaluate((button) => button.clientHeight)).toBeGreaterThanOrEqual(20);
+    await page.getByRole('button', { name: 'Next week' }).click();
+    await expect(calendar).not.toHaveText(weekLabel ?? '');
+    await expect(breakfast).toBeHidden();
+    await page.getByRole('button', { name: 'Previous week' }).click();
+    await expect(calendar).toHaveText(weekLabel ?? '');
+    await page.getByRole('button', { name: 'Previous week' }).click();
+    await page.getByRole('group', { name: 'Week navigation' }).getByRole('button', { name: 'Today' }).click();
+    await expect(breakfast).toBeVisible();
   });
 });

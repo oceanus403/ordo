@@ -102,31 +102,31 @@
 </a>
 
 <div class="flex min-h-screen flex-col bg-canvas text-ink md:flex-row">
-  <aside class="flex flex-col gap-4 border-b border-line bg-muted px-2.5 py-4 md:sticky md:top-0 md:h-screen md:w-[220px] md:shrink-0 md:border-r md:border-b-0">
-    <div class="section-title px-2.5">Ordo</div>
-    <nav aria-label="Primary" class="flex flex-wrap gap-1 md:mt-3 md:flex-col">
+  <aside class="flex flex-col border-b border-line bg-muted px-[10px] pb-[19px] pt-[22px] md:sticky md:top-0 md:h-screen md:w-[220px] md:shrink-0 md:border-r md:border-b-0">
+    <div class="section-title px-[10px] leading-5">Ordo</div>
+    <nav aria-label="Primary" class="mt-[24px] flex flex-wrap gap-[4px] md:flex-col">
       {#each navItems as item}
         <button type="button" onclick={() => store.setView(item.id)}
           aria-current={store.activeView === item.id ? 'page' : undefined}
-          class="flex h-[30px] items-center gap-2.5 rounded-md border border-transparent px-2.5 text-left hover:bg-hover aria-[current=page]:border-line aria-[current=page]:bg-white aria-[current=page]:font-medium">
+          class="flex h-[30px] items-center gap-[10px] rounded-md border border-transparent px-[10px] text-left hover:bg-hover aria-[current=page]:border-line aria-[current=page]:bg-white aria-[current=page]:font-medium">
           <Icon name={item.id === 'today' ? 'clock' : item.icon} size={14} />
           {item.label}
         </button>
       {/each}
     </nav>
-    <div class="mt-auto flex flex-col gap-2 border-t border-line px-2.5 pt-3">
+    <div class="mx-[10px] mt-4 flex flex-col gap-[5px] border-t border-line pt-[14px] md:mt-auto">
       <span class="text-xs text-ink-3">Local workspace</span>
       <button type="button" class="button" onclick={openPalette} aria-keyshortcuts="Meta+K Control+K">Quick actions</button>
     </div>
   </aside>
 
   <div class="min-w-0 flex-1">
-    <div class="flex h-14 items-center justify-between border-b border-line px-6">
+    <div class="flex h-[56px] items-center justify-between border-b border-line px-[24px]">
       <span class="text-xs text-ink-3">{navItems.find((item) => item.id === store.activeView)?.label}</span>
-      <button type="button" class="button primary" disabled={store.busy || !store.pendingTaskCount || store.reviewingReplan}
+      <button type="button" class="button primary min-w-[136px]" disabled={store.busy || !store.pendingTaskCount || store.reviewingReplan}
         onclick={() => store.runAutoSchedule()}>Auto-schedule</button>
     </div>
-    <main id="main-content" class="min-w-0 px-4 py-5 sm:px-6">
+    <main id="main-content" class="min-w-0 px-4 py-[22px] sm:px-[24px]">
       {#if !store.workspace}
         <p class="text-xs text-ink-3">Loading workspace…</p>
       {:else if store.activeView === 'today'}

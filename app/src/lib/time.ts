@@ -20,6 +20,12 @@ export function dayOf(min: Minute): number {
   return Math.max(0, Math.min(6, Math.floor(min / DAY_MIN)));
 }
 
+export function workspaceDate(day: number): Date {
+  const date = new Date();
+  date.setDate(date.getDate() + day - (date.getDay() + 6) % 7);
+  return date;
+}
+
 export function minuteOfDay(min: Minute): number {
   const m = min % DAY_MIN;
   return m < 0 ? m + DAY_MIN : m;

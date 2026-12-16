@@ -79,7 +79,6 @@
 .section-title { font-size: 14px; font-weight: 600; }
 .desktop-dialog::backdrop { background: rgb(17 17 17 / .38); }
 .button[aria-pressed="true"] { background: var(--color-muted); }
-.calendar-grid { display: grid; grid-template-columns: 94px repeat(7, minmax(0, 1fr)); }
 .calendar-tone { background: var(--event-bg); color: var(--event-ink); border-color: color-mix(in srgb, var(--event-ink) 36%, var(--event-bg)); }
 .calendar-tone[data-kind="task"] { --event-bg: #ebf3fe; --event-ink: #1d4ed8; }
 .calendar-tone[data-kind="sleep"] { --event-bg: #eef2f6; --event-ink: #334155; }
